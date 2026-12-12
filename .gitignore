@@ -1,0 +1,22 @@
+# Binaries & build outputs
+bin/
+/dist/
+*.exe
+*.bin
+
+# Local data & runtime
+data/
+tmp/
+.env
+.env.local
+
+# Frontend
+web/node_modules/
+web/dist/*
+!web/dist/.gitkeep
+*.tsbuildinfo
+
+# OS & IDE
+.DS_Store
+.idea/
+.vscode/

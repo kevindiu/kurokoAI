@@ -1,0 +1,232 @@
+/* kurokoAI AppKit Design System — Shared offline stylesheet for all generated Go Topic Web Apps */
+:root {
+  --ak-bg: #f8fafc;
+  --ak-surface: #ffffff;
+  --ak-surface-muted: #f1f5f9;
+  --ak-border: #e2e8f0;
+  --ak-text: #0f172a;
+  --ak-text-muted: #64748b;
+  --ak-primary: #2563eb;
+  --ak-primary-hover: #1d4ed8;
+  --ak-danger: #dc2626;
+  --ak-danger-bg: #fef2f2;
+  --ak-success: #16a34a;
+  --ak-success-bg: #f0fdf4;
+  --ak-radius: 12px;
+  --ak-shadow: 0 1px 3px rgba(15, 23, 42, 0.06), 0 1px 2px rgba(15, 23, 42, 0.04);
+}
+
+*, *::before, *::after { box-sizing: border-box; }
+
+body.appkit-body {
+  margin: 0;
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "Noto Sans TC", sans-serif;
+  background: var(--ak-bg);
+  color: var(--ak-text);
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+}
+
+.appkit-container {
+  max-width: 980px;
+  margin: 0 auto;
+  padding: 1.5rem 1.25rem 3rem;
+}
+
+.appkit-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.5rem;
+}
+
+.appkit-header h1 {
+  margin: 0;
+  font-size: 1.5rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+}
+
+.appkit-subtitle {
+  margin: 0.25rem 0 0;
+  color: var(--ak-text-muted);
+  font-size: 0.925rem;
+}
+
+.appkit-card {
+  background: var(--ak-surface);
+  border: 1px solid var(--ak-border);
+  border-radius: var(--ak-radius);
+  padding: 1.25rem;
+  box-shadow: var(--ak-shadow);
+  margin-bottom: 1rem;
+}
+
+.appkit-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 1rem;
+}
+
+.appkit-stats {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
+  gap: 0.875rem;
+  margin-bottom: 1.25rem;
+}
+
+.appkit-stat {
+  background: var(--ak-surface);
+  border: 1px solid var(--ak-border);
+  border-radius: var(--ak-radius);
+  padding: 1rem 1.125rem;
+  box-shadow: var(--ak-shadow);
+}
+
+.appkit-stat-label {
+  font-size: 0.8rem;
+  font-weight: 600;
+  color: var(--ak-text-muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.appkit-stat-value {
+  font-size: 1.5rem;
+  font-weight: 700;
+  margin-top: 0.25rem;
+}
+
+.appkit-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+  align-items: center;
+}
+
+.appkit-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  padding: 0.75rem 0;
+  border-bottom: 1px solid var(--ak-border);
+}
+
+.appkit-row:last-child { border-bottom: none; }
+
+.appkit-input, .appkit-select, .appkit-textarea {
+  appearance: none;
+  background: var(--ak-surface);
+  border: 1px solid var(--ak-border);
+  border-radius: 8px;
+  padding: 0.55rem 0.75rem;
+  font-size: 0.925rem;
+  color: var(--ak-text);
+  outline: none;
+  transition: border-color 0.15s, box-shadow 0.15s;
+}
+
+.appkit-input:focus, .appkit-select:focus, .appkit-textarea:focus {
+  border-color: var(--ak-primary);
+  box-shadow: 0 0 0 3px rgba(37, 99, 235, 0.14);
+}
+
+.appkit-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.4rem;
+  padding: 0.55rem 1rem;
+  border-radius: 8px;
+  border: 1px solid var(--ak-border);
+  background: var(--ak-surface);
+  color: var(--ak-text);
+  font-size: 0.875rem;
+  font-weight: 600;
+  cursor: pointer;
+  transition: all 0.15s ease;
+}
+
+.appkit-btn:hover { background: var(--ak-surface-muted); }
+
+.appkit-btn-primary {
+  background: var(--ak-primary);
+  border-color: var(--ak-primary);
+  color: #ffffff;
+}
+
+.appkit-btn-primary:hover { background: var(--ak-primary-hover); }
+
+.appkit-btn-ghost {
+  border-color: transparent;
+  background: transparent;
+  color: var(--ak-text-muted);
+}
+
+.appkit-btn-ghost:hover {
+  background: var(--ak-surface-muted);
+  color: var(--ak-text);
+}
+
+.appkit-btn-danger {
+  background: var(--ak-danger-bg);
+  border-color: #fecaca;
+  color: var(--ak-danger);
+}
+
+.appkit-btn-danger:hover { background: #fee2e2; }
+
+.appkit-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.2rem 0.6rem;
+  border-radius: 999px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  background: var(--ak-surface-muted);
+  color: var(--ak-text-muted);
+}
+
+.appkit-badge-success { background: var(--ak-success-bg); color: var(--ak-success); }
+.appkit-badge-primary { background: #eff6ff; color: var(--ak-primary); }
+
+.appkit-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.9rem;
+}
+
+.appkit-table th {
+  text-align: left;
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--ak-text-muted);
+  padding: 0.65rem 0.75rem;
+  border-bottom: 1px solid var(--ak-border);
+}
+
+.appkit-table td {
+  padding: 0.75rem;
+  border-bottom: 1px solid var(--ak-border);
+}
+
+.appkit-table tr:last-child td { border-bottom: none; }
+
+.appkit-tabs {
+  display: flex;
+  gap: 0.5rem;
+  margin-bottom: 1rem;
+  border-bottom: 1px solid var(--ak-border);
+  padding-bottom: 0.5rem;
+}
+
+.appkit-empty {
+  text-align: center;
+  padding: 2.5rem 1rem;
+  color: var(--ak-text-muted);
+}

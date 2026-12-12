@@ -1,0 +1,80 @@
+package appruntime
+
+import (
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/kevindiu/kurokoAI/internal/config"
+	"github.com/kevindiu/kurokoAI/internal/db"
+)
+
+func TestServeSubPath_PathScopedCSPAndStripPrefix(t *testing.T) {
+	sockDir, err := os.MkdirTemp("/tmp", "kuroko-rt-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer os.RemoveAll(sockDir)
+	sockPath := filepath.Join(sockDir, "demo.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	appMux := http.NewServeMux()
+	appMux.HandleFunc("GET /hello", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte("hello from unix app"))
+	})
+	srv := &http.Server{Handler: appMux}
+	go srv.Serve(ln)
+	defer srv.Close()
+
+	mgr := &Manager{
+		cfg: &config.Config{AppIdleTimeout: time.Minute},
+		procs: map[string]*managedProc{
+			"demo": {
+				slug:       "demo",
+				socketPath: sockPath,
+				lastUsed:   time.Now(),
+				done:       make(chan struct{}),
+			},
+		},
+		locks:  map[string]*sync.Mutex{},
+		stopCh: make(chan struct{}),
+	}
+	topic := &db.Topic{Slug: "demo", AppStatus: "ready"}
+
+	// 1. Trailing-slash redirect on /apps/demo -> /apps/demo/
+	recRedirect := httptest.NewRecorder()
+	reqRedirect := httptest.NewRequest(http.MethodGet, "http://example.com/apps/demo", nil)
+	mgr.ServeSubPath(recRedirect, reqRedirect, topic)
+	if recRedirect.Code != http.StatusTemporaryRedirect || recRedirect.Header().Get("Location") != "/apps/demo/" {
+		t.Fatalf("expected redirect to /apps/demo/, got %d loc=%q", recRedirect.Code, recRedirect.Header().Get("Location"))
+	}
+
+	// 2. Proxied request strips /apps/demo prefix and injects path-scoped CSP
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "http://example.com/apps/demo/hello", nil)
+	mgr.ServeSubPath(rec, req, topic)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d body=%q", rec.Code, rec.Body.String())
+	}
+	if rec.Body.String() != "hello from unix app" {
+		t.Fatalf("unexpected proxied body: %q", rec.Body.String())
+	}
+	csp := rec.Header().Get("Content-Security-Policy")
+	if !strings.Contains(csp, "connect-src http://example.com/apps/demo/") {
+		t.Fatalf("expected path-scoped connect-src in CSP, got: %q", csp)
+	}
+	if !strings.Contains(csp, "form-action http://example.com/apps/demo/") {
+		t.Fatalf("expected path-scoped form-action in CSP, got: %q", csp)
+	}
+}

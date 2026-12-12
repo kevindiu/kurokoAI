@@ -1,0 +1,270 @@
+export interface Topic {
+  id: string;
+  slug: string;
+  title: string;
+  icon: string;
+  summary: string;
+  pinned: boolean;
+  archived: boolean;
+  app_status: "none" | "building" | "ready" | "error";
+  app_version: number;
+  app_db_name?: string;
+  app_visibility: "private" | "shared";
+  share_token?: string;
+  message_count: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface ToolCall {
+  id: string;
+  name: string;
+  arguments: Record<string, unknown> | string;
+}
+
+export interface Message {
+  id: string;
+  topic_id: string;
+  role: "user" | "assistant" | "tool" | "system";
+  content: string;
+  tool_calls?: ToolCall[];
+  tool_call_id?: string;
+  created_at: string;
+}
+
+export interface AppVersion {
+  id: string;
+  topic_id: string;
+  version: number;
+  changelog: string;
+  build_log: string;
+  status: string;
+  created_at: string;
+}
+
+export interface TopicFile {
+  id: string;
+  topic_id: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  summary: string;
+  created_at: string;
+}
+
+export interface ColumnSchema {
+  name: string;
+  data_type: string;
+  nullable: boolean;
+}
+
+export interface TableSchema {
+  schema: string;
+  table: string;
+  columns: ColumnSchema[];
+  row_count: number;
+}
+
+export interface TopicDetail {
+  topic: Topic;
+  messages: Message[];
+  versions: AppVersion[];
+  files: TopicFile[];
+  tables: TableSchema[] | null;
+}
+
+export interface ProviderConfig {
+  id: string;
+  name: string;
+  kind: "openai" | "anthropic" | "gemini" | "openai_compat";
+  api_key: string;
+  base_url: string;
+  default_model: string;
+  enabled: boolean;
+}
+
+export interface RoutingConfig {
+  chat_provider: string;
+  chat_model: string;
+  fast_provider: string;
+  fast_model: string;
+  builder_provider: string;
+  builder_model: string;
+  embedding_provider: string;
+  embedding_model: string;
+}
+
+export interface RuntimeSettings {
+  providers: ProviderConfig[];
+  routing: RoutingConfig;
+  context_budget_tokens: number;
+  auto_propose_apps: boolean;
+  developer_mode: boolean;
+}
+
+export interface MCPServer {
+  id?: string;
+  name: string;
+  transport: "stdio" | "http";
+  command_or_url: string;
+  args: string[];
+  env: Record<string, string>;
+  enabled: boolean;
+}
+
+export interface AppProposal {
+  title: string;
+  reason: string;
+  features?: string[];
+  spec: string;
+}
+
+export interface AGUIEvent {
+  type:
+    | "topic_routed"
+    | "status"
+    | "text_delta"
+    | "tool_start"
+    | "tool_end"
+    | "app_proposal"
+    | "app_build_progress"
+    | "app_ready"
+    | "done"
+    | "error";
+  payload: Record<string, unknown>;
+}
+
+async function reqJSON<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, {
+    ...init,
+    headers: {
+      "Content-Type": "application/json",
+      "X-Kuroko-Client": "shell",
+      ...(init?.headers || {}),
+    },
+  });
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) {
+    throw new Error((data as { error?: string }).error || `Request failed (${res.status})`);
+  }
+  return data as T;
+}
+
+export const api = {
+  authStatus: () =>
+    reqJSON<{ password_enabled: boolean; authenticated: boolean }>("/api/auth/status"),
+  login: (password: string) =>
+    reqJSON<{ authenticated: boolean }>("/api/auth/login", {
+      method: "POST",
+      body: JSON.stringify({ password }),
+    }),
+  logout: () => reqJSON("/api/auth/logout", { method: "POST" }),
+
+  listTopics: () => reqJSON<{ topics: Topic[] }>("/api/topics"),
+  getTopic: (id: string) => reqJSON<TopicDetail>(`/api/topics/${id}`),
+  updateTopic: (id: string, patch: Partial<Topic>) =>
+    reqJSON<{ topic: Topic }>(`/api/topics/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteTopic: (id: string) => reqJSON(`/api/topics/${id}`, { method: "DELETE" }),
+
+  uploadFile: async (topicId: string, file: File) => {
+    const fd = new FormData();
+    fd.append("file", file);
+    const res = await fetch(`/api/topics/${topicId}/files`, {
+      method: "POST",
+      headers: { "X-Kuroko-Client": "shell" },
+      body: fd,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.error || "Upload failed");
+    return data as { file: TopicFile };
+  },
+
+  buildTopicApp: (topicId: string, spec: string, changelog?: string) =>
+    reqJSON<{ topic: Topic; result: { version: number; url: string } }>(
+      `/api/topics/${topicId}/app/build`,
+      {
+        method: "POST",
+        body: JSON.stringify({ spec, changelog }),
+      }
+    ),
+  rollbackTopicApp: (topicId: string, version: number) =>
+    reqJSON<{ topic: Topic }>(`/api/topics/${topicId}/app/rollback`, {
+      method: "POST",
+      body: JSON.stringify({ version }),
+    }),
+  getAppSource: (topicId: string) =>
+    reqJSON<{ source: string; version: number }>(`/api/topics/${topicId}/app/source`),
+
+  getSettings: () => reqJSON<{ settings: RuntimeSettings }>("/api/settings"),
+  saveSettings: (settings: RuntimeSettings) =>
+    reqJSON<{ settings: RuntimeSettings }>("/api/settings", {
+      method: "PUT",
+      body: JSON.stringify(settings),
+    }),
+  testProvider: (provider: ProviderConfig, model?: string) =>
+    reqJSON<{ ok: boolean; error?: string }>("/api/settings/test-provider", {
+      method: "POST",
+      body: JSON.stringify({ provider, model }),
+    }),
+
+  listMCP: () =>
+    reqJSON<{ servers: MCPServer[]; tools: { name: string; description: string }[] }>("/api/mcp"),
+  saveMCP: (server: MCPServer) =>
+    reqJSON<{ server: MCPServer }>("/api/mcp", {
+      method: "POST",
+      body: JSON.stringify(server),
+    }),
+  deleteMCP: (id: string) => reqJSON(`/api/mcp/${id}`, { method: "DELETE" }),
+};
+
+export async function streamAGUIChat(
+  payload: { topic_id?: string; message: string },
+  onEvent: (ev: AGUIEvent) => void,
+  signal?: AbortSignal
+): Promise<void> {
+  const res = await fetch("/api/ag-ui/chat", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Kuroko-Client": "shell",
+    },
+    body: JSON.stringify(payload),
+    signal,
+  });
+
+  if (!res.ok || !res.body) {
+    const err = await res.json().catch(() => ({ error: `HTTP ${res.status}` }));
+    throw new Error(err.error || "Chat stream failed");
+  }
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+
+    let sepIdx: number;
+    while ((sepIdx = buffer.indexOf("\n\n")) !== -1) {
+      const frame = buffer.slice(0, sepIdx);
+      buffer = buffer.slice(sepIdx + 2);
+      for (const line of frame.split("\n")) {
+        if (line.startsWith("data:")) {
+          const jsonStr = line.slice(5).trim();
+          if (!jsonStr) continue;
+          try {
+            const parsed = JSON.parse(jsonStr) as AGUIEvent;
+            onEvent(parsed);
+          } catch {
+            // ignore partial/malformed frame
+          }
+        }
+      }
+    }
+  }
+}

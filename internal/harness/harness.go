@@ -1,0 +1,595 @@
+package harness
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/kevindiu/kurokoAI/internal/builder"
+	"github.com/kevindiu/kurokoAI/internal/config"
+	"github.com/kevindiu/kurokoAI/internal/db"
+	"github.com/kevindiu/kurokoAI/internal/llm"
+	mcpclient "github.com/kevindiu/kurokoAI/internal/mcp"
+	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
+	"github.com/kevindiu/kurokoAI/internal/topic"
+)
+
+// AGUIEvent represents a real-time Agent-User Interaction event streamed over SSE to the Main Shell.
+type AGUIEvent struct {
+	Type    string `json:"type"` // topic_routed, status, text_delta, tool_start, tool_end, app_proposal, app_build_progress, app_ready, done, error
+	Payload any    `json:"payload"`
+}
+
+// ChatRequest is sent by the Main Shell to initiate an Omni-Chat or Topic-scoped turn.
+type ChatRequest struct {
+	TopicID *uuid.UUID `json:"topic_id,omitempty"`
+	Message string     `json:"message"`
+}
+
+// Harness orchestrates topic routing, context compaction, multi-step tool execution,
+// MCP bridge calls, and on-demand Go Topic Web App creation/evolution.
+type Harness struct {
+	cfg         *config.Config
+	store       *db.Store
+	llmRouter   *llm.Router
+	topicRouter *topic.Router
+	builder     *builder.Builder
+	runtime     *appruntime.Manager
+	mcp         *mcpclient.Manager
+}
+
+func New(
+	cfg *config.Config,
+	store *db.Store,
+	llmRouter *llm.Router,
+	topicRouter *topic.Router,
+	appBuilder *builder.Builder,
+	rt *appruntime.Manager,
+	mcpMgr *mcpclient.Manager,
+) *Harness {
+	return &Harness{
+		cfg:         cfg,
+		store:       store,
+		llmRouter:   llmRouter,
+		topicRouter: topicRouter,
+		builder:     appBuilder,
+		runtime:     rt,
+		mcp:         mcpMgr,
+	}
+}
+
+// RunTurn executes a full conversational agent turn, streaming AG-UI events via emit.
+func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEvent)) error {
+	if strings.TrimSpace(req.Message) == "" {
+		return fmt.Errorf("message cannot be empty")
+	}
+
+	// 1. Route to existing or newly created Topic Space
+	emit(AGUIEvent{Type: "status", Payload: map[string]string{"text": "Organizing topic..."}})
+	routed, err := h.topicRouter.Route(ctx, req.Message, req.TopicID)
+	if err != nil {
+		return fmt.Errorf("topic routing failed: %w", err)
+	}
+	t := routed.Topic
+	emit(AGUIEvent{
+		Type: "topic_routed",
+		Payload: map[string]any{
+			"topic":      t,
+			"created":    routed.Created,
+			"confidence": routed.Confidence,
+			"reason":     routed.Reason,
+		},
+	})
+
+	// 2. Persist user message
+	userMsg := &db.Message{
+		TopicID: t.ID,
+		Role:    "user",
+		Content: req.Message,
+	}
+	if err := h.store.AddMessage(ctx, userMsg); err != nil {
+		return err
+	}
+
+	// 3. Load history & perform active context compaction if approaching budget
+	history, err := h.store.ListMessages(ctx, t.ID, 80)
+	if err != nil {
+		return err
+	}
+	history = h.maybeCompactHistory(ctx, t, history, emit)
+
+	// 4. Assemble dynamic system prompt (topic memory + uploaded files + live App _meta/state)
+	systemPrompt := h.buildSystemPrompt(ctx, t)
+	tools := h.buildToolDefs(t)
+
+	// Convert persisted history to llm.Messages
+	llmMsgs := make([]llm.Message, 0, len(history))
+	for _, m := range history {
+		lm := llm.Message{
+			Role:       m.Role,
+			Content:    m.Content,
+			ToolCallID: m.ToolCallID,
+		}
+		for _, tc := range m.ToolCalls {
+			lm.ToolCalls = append(lm.ToolCalls, llm.ToolCall{
+				ID:        tc.ID,
+				Name:      tc.Name,
+				Arguments: tc.Arguments,
+			})
+		}
+		llmMsgs = append(llmMsgs, lm)
+	}
+
+	// 5. Agent ReAct Execution Loop (max 8 tool rounds per user turn)
+	const maxSteps = 8
+	for step := range maxSteps {
+		emit(AGUIEvent{Type: "status", Payload: map[string]string{"text": "Thinking..."}})
+
+		resp, err := h.llmRouter.Generate(ctx, llm.RoleChat, llm.Request{
+			System:   systemPrompt,
+			Messages: llmMsgs,
+			Tools:    tools,
+		}, func(ev llm.StreamEvent) {
+			if ev.TextDelta != "" {
+				emit(AGUIEvent{Type: "text_delta", Payload: map[string]string{"delta": ev.TextDelta}})
+			}
+		})
+		if err != nil {
+			return err
+		}
+
+		// Persist assistant message (text and/or tool calls)
+		var dbCalls []db.ToolCall
+		for _, tc := range resp.ToolCalls {
+			dbCalls = append(dbCalls, db.ToolCall{
+				ID:        tc.ID,
+				Name:      tc.Name,
+				Arguments: tc.Arguments,
+			})
+		}
+		asstMsg := &db.Message{
+			TopicID:   t.ID,
+			Role:      "assistant",
+			Content:   resp.Text,
+			ToolCalls: dbCalls,
+		}
+		_ = h.store.AddMessage(ctx, asstMsg)
+
+		llmMsgs = append(llmMsgs, llm.Message{
+			Role:      "assistant",
+			Content:   resp.Text,
+			ToolCalls: resp.ToolCalls,
+		})
+
+		// If no tool calls, the turn is complete!
+		if len(resp.ToolCalls) == 0 {
+			break
+		}
+
+		// Execute requested tool calls
+		for _, tc := range resp.ToolCalls {
+			emit(AGUIEvent{
+				Type: "tool_start",
+				Payload: map[string]any{
+					"id":        tc.ID,
+					"name":      tc.Name,
+					"arguments": string(tc.Arguments),
+				},
+			})
+
+			resultStr, toolErr := h.executeTool(ctx, t, tc, emit)
+			if toolErr != nil {
+				resultStr = fmt.Sprintf(`{"error": %q}`, toolErr.Error())
+			}
+
+			// Response Offloading: keep huge tool outputs out of the prompt context
+			resultStr = h.offloadIfLarge(t.ID, tc.Name, resultStr)
+
+			emit(AGUIEvent{
+				Type: "tool_end",
+				Payload: map[string]any{
+					"id":     tc.ID,
+					"name":   tc.Name,
+					"ok":     toolErr == nil,
+					"result": truncatePreview(resultStr, 800),
+				},
+			})
+
+			toolMsg := &db.Message{
+				TopicID:    t.ID,
+				Role:       "tool",
+				Content:    resultStr,
+				ToolCallID: tc.ID,
+			}
+			_ = h.store.AddMessage(ctx, toolMsg)
+
+			llmMsgs = append(llmMsgs, llm.Message{
+				Role:       "tool",
+				Content:    resultStr,
+				ToolCallID: tc.ID,
+				ToolName:   tc.Name,
+			})
+		}
+
+		// Refresh topic metadata & tools in case build_topic_app just created an app
+		if refreshed, err := h.store.GetTopicByID(ctx, t.ID); err == nil {
+			t = refreshed
+			tools = h.buildToolDefs(t)
+		}
+
+		if step == maxSteps-1 {
+			emit(AGUIEvent{Type: "text_delta", Payload: map[string]string{"delta": "\n\n(Reached maximum tool steps for this turn.)"}})
+		}
+	}
+
+	// Reload fresh topic for final done payload
+	if fresh, err := h.store.GetTopicByID(ctx, t.ID); err == nil {
+		t = fresh
+	}
+	emit(AGUIEvent{Type: "done", Payload: map[string]any{"topic": t}})
+	return nil
+}
+
+func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic) string {
+	var sb strings.Builder
+	sb.WriteString("You are kurokoAI — a warm, ultra-capable personal AI assistant designed so ANYONE (including non-technical people) can accomplish tasks effortlessly.\n")
+	sb.WriteString("Always respond in the same language the user uses (e.g., Cantonese / Traditional Chinese, English, Japanese, etc.).\n")
+	sb.WriteString("Keep explanations clear, friendly, and free of scary technical jargon unless the user asks for technical details.\n\n")
+
+	sb.WriteString(fmt.Sprintf("## Current Topic Space\n- Title: %s %s\n- Slug: %s\n- Summary: %s\n", t.Icon, t.Title, t.Slug, t.Summary))
+	if t.AppStatus == "ready" {
+		sb.WriteString(fmt.Sprintf("- Live Web App: /apps/%s/ (version v%d, isolated PostgreSQL DB: %s)\n", t.Slug, t.AppVersion, t.AppDBName))
+	} else {
+		sb.WriteString("- Live Web App: None yet\n")
+	}
+
+	// Inject live App _meta/state for seamless App -> Chat awareness
+	if t.AppStatus == "ready" {
+		if metaState, err := h.runtime.FetchMetaState(ctx, t); err == nil && metaState != "" {
+			sb.WriteString("\n## Live Web App State (`/_meta/state`)\n")
+			sb.WriteString(truncatePreview(metaState, 2500))
+			sb.WriteString("\n")
+		}
+	}
+
+	// Inject recent Topic Memories (summaries, facts, user UI events)
+	if mems, err := h.store.ListMemories(ctx, t.ID, 12); err == nil && len(mems) > 0 {
+		sb.WriteString("\n## Topic Memory\n")
+		for _, m := range mems {
+			sb.WriteString(fmt.Sprintf("- [%s] %s\n", m.Kind, m.Content))
+		}
+	}
+
+	// Inject uploaded Topic Files
+	if files, err := h.store.ListTopicFiles(ctx, t.ID); err == nil && len(files) > 0 {
+		sb.WriteString("\n## Uploaded Files in This Topic\n")
+		for _, f := range files {
+			sb.WriteString(fmt.Sprintf("- %s (%s, %d bytes): %s\n", f.Filename, f.MimeType, f.SizeBytes, f.Summary))
+		}
+	}
+
+	sb.WriteString("\n## How to Use Topic Web Apps\n")
+	sb.WriteString("- For simple Q&A, just answer directly in chat.\n")
+	sb.WriteString("- When the user is tracking, planning, calculating, comparing, collecting entries, or solving a recurring workflow where an interactive UI would genuinely help:\n")
+	sb.WriteString("  - If the user EXPLICITLY asks to build/create/update a web app, tool, tracker, dashboard, or form -> call `build_topic_app` immediately!\n")
+	sb.WriteString("  - If the user didn't explicitly ask yet, answer helpfully AND call `propose_web_app` so the UI shows a friendly 1-click button to generate the interactive web app.\n")
+	sb.WriteString("- When a Web App already exists for this topic:\n")
+	sb.WriteString("  - To inspect or summarize its data -> use `query_topic_db` or `inspect_topic_app`.\n")
+	sb.WriteString("  - To add/modify features or fix a UI bug -> call `build_topic_app` with clear change instructions (existing PostgreSQL data is preserved!).\n")
+	return sb.String()
+}
+
+func (h *Harness) buildToolDefs(t *db.Topic) []llm.ToolDef {
+	tools := []llm.ToolDef{
+		{
+			Name:        "propose_web_app",
+			Description: "Suggest building an interactive Topic Web App to the user via a friendly 1-click card when a UI would help solve their problem (use when the user did NOT explicitly ask to build it yet).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":    map[string]any{"type": "string", "description": "Short friendly name of the proposed app"},
+					"reason":   map[string]any{"type": "string", "description": "1-sentence explanation of how this interactive app helps the user"},
+					"features": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "2-4 concise feature bullet points"},
+					"spec":     map[string]any{"type": "string", "description": "Detailed build prompt to run if the user clicks Create"},
+				},
+				"required": []string{"title", "reason", "spec"},
+			},
+		},
+		{
+			Name:        "build_topic_app",
+			Description: "Create or evolve this topic's dedicated Go + PostgreSQL + Datastar Web App and automatically expose it at /apps/{slug}/. Runs static checks, compiles, smoke-tests, and launches it.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"spec":      map[string]any{"type": "string", "description": "Clear, complete specification of what the web app should do, its data fields/schemas, interactive controls, and user language"},
+					"changelog": map[string]any{"type": "string", "description": "Short 1-line summary of this release"},
+				},
+				"required": []string{"spec"},
+			},
+		},
+		{
+			Name:        "save_memory",
+			Description: "Save an important user preference, goal, or fact into this topic's durable memory.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"content": map[string]any{"type": "string", "description": "Concise fact or preference to remember"},
+				},
+				"required": []string{"content"},
+			},
+		},
+		{
+			Name:        "web_fetch",
+			Description: "Fetch the text content of a public HTTP/HTTPS webpage URL.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"url": map[string]any{"type": "string", "description": "URL to fetch"},
+				},
+				"required": []string{"url"},
+			},
+		},
+	}
+
+	if t.AppStatus == "ready" {
+		tools = append(tools,
+			llm.ToolDef{
+				Name:        "inspect_topic_app",
+				Description: "Inspect this topic's running Web App live state (/_meta/state) and PostgreSQL database tables/schemas.",
+				Parameters:  map[string]any{"type": "object", "properties": map[string]any{}},
+			},
+			llm.ToolDef{
+				Name:        "query_topic_db",
+				Description: "Run a safe READ ONLY PostgreSQL SELECT query against this topic's isolated database to answer questions about the user's app data.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"sql": map[string]any{"type": "string", "description": "SELECT query to execute"},
+					},
+					"required": []string{"sql"},
+				},
+			},
+			llm.ToolDef{
+				Name:        "call_topic_app",
+				Description: "Send an HTTP request directly to this topic's running Go Web App (e.g., POST /items) to update data from chat.",
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"method": map[string]any{"type": "string", "description": "HTTP method (GET, POST, PUT, DELETE)"},
+						"path":   map[string]any{"type": "string", "description": "Relative route inside the app (e.g. /items)"},
+						"body":   map[string]any{"type": "string", "description": "Optional JSON request body"},
+					},
+					"required": []string{"method", "path"},
+				},
+			},
+		)
+	}
+
+	// Append connected MCP server tools
+	if h.mcp != nil {
+		tools = append(tools, h.mcp.ToolDefs()...)
+	}
+	return tools
+}
+
+func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall, emit func(AGUIEvent)) (string, error) {
+	switch tc.Name {
+	case "propose_web_app":
+		var args struct {
+			Title    string   `json:"title"`
+			Reason   string   `json:"reason"`
+			Features []string `json:"features"`
+			Spec     string   `json:"spec"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		emit(AGUIEvent{Type: "app_proposal", Payload: args})
+		return `{"proposed": true, "note": "App proposal card displayed to user"}`, nil
+
+	case "build_topic_app":
+		var args struct {
+			Spec      string `json:"spec"`
+			Changelog string `json:"changelog"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		res, err := h.builder.BuildApp(ctx, t, args.Spec, args.Changelog, func(stage, detail string) {
+			emit(AGUIEvent{
+				Type: "app_build_progress",
+				Payload: map[string]string{
+					"stage":  stage,
+					"detail": detail,
+					"slug":   t.Slug,
+				},
+			})
+		})
+		if err != nil {
+			return "", err
+		}
+		emit(AGUIEvent{
+			Type: "app_ready",
+			Payload: map[string]any{
+				"slug":      t.Slug,
+				"url":       res.URL,
+				"version":   res.Version,
+				"changelog": res.Changelog,
+			},
+		})
+		out, _ := json.Marshal(res)
+		return string(out), nil
+
+	case "inspect_topic_app":
+		meta, _ := h.runtime.FetchMetaState(ctx, t)
+		tables, err := h.store.InspectTopicDB(ctx, t.AppDBName)
+		if err != nil {
+			return "", err
+		}
+		out, _ := json.Marshal(map[string]any{
+			"url":        "/apps/" + t.Slug + "/",
+			"version":    t.AppVersion,
+			"db_name":    t.AppDBName,
+			"meta_state": meta,
+			"tables":     tables,
+		})
+		return string(out), nil
+
+	case "query_topic_db":
+		var args struct {
+			SQL string `json:"sql"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		rows, err := h.store.QueryTopicDBReadOnly(ctx, t.AppDBName, args.SQL)
+		if err != nil {
+			return "", err
+		}
+		out, _ := json.Marshal(map[string]any{"rows": rows, "count": len(rows)})
+		return string(out), nil
+
+	case "call_topic_app":
+		var args struct {
+			Method string `json:"method"`
+			Path   string `json:"path"`
+			Body   string `json:"body"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		status, body, err := h.runtime.CallEndpoint(ctx, t, args.Method, args.Path, args.Body)
+		if err != nil {
+			return "", err
+		}
+		// Trigger PostgreSQL NOTIFY so open tabs listening on app_updated refresh live
+		_ = h.store.NotifyTopicDB(ctx, t.AppDBName, "app_updated", "chat_tool_update")
+		out, _ := json.Marshal(map[string]any{"status": status, "body": body})
+		return string(out), nil
+
+	case "save_memory":
+		var args struct {
+			Content string `json:"content"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		var vec []float32
+		if vecs, err := h.llmRouter.Embed(ctx, []string{args.Content}); err == nil && len(vecs) > 0 {
+			vec = vecs[0]
+		}
+		mem, err := h.store.AddMemory(ctx, t.ID, "fact", args.Content, vec)
+		if err != nil {
+			return "", err
+		}
+		out, _ := json.Marshal(mem)
+		return string(out), nil
+
+	case "web_fetch":
+		var args struct {
+			URL string `json:"url"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		return fetchWebText(ctx, args.URL)
+
+	default:
+		if h.mcp != nil && h.mcp.IsMCPTool(tc.Name) {
+			return h.mcp.Call(ctx, tc.Name, tc.Arguments)
+		}
+		return "", fmt.Errorf("unknown tool %q", tc.Name)
+	}
+}
+
+// maybeCompactHistory triggers Active Context Compaction when estimated tokens exceed 75% of budget.
+func (h *Harness) maybeCompactHistory(ctx context.Context, t *db.Topic, msgs []db.Message, emit func(AGUIEvent)) []db.Message {
+	budget := h.llmRouter.Settings().ContextBudgetTokens
+	if budget <= 0 {
+		budget = 64000
+	}
+	estTokens := 0
+	for _, m := range msgs {
+		estTokens += len(m.Content)/4 + 16
+	}
+	if estTokens < int(float64(budget)*0.75) || len(msgs) <= 12 {
+		return msgs
+	}
+
+	emit(AGUIEvent{Type: "status", Payload: map[string]string{"text": "Compacting long conversation memory..."}})
+	split := len(msgs) - 10
+	older := msgs[:split]
+	recent := msgs[split:]
+
+	var transcript strings.Builder
+	for _, m := range older {
+		transcript.WriteString(fmt.Sprintf("%s: %s\n", m.Role, truncatePreview(m.Content, 500)))
+	}
+	resp, err := h.llmRouter.Generate(ctx, llm.RoleFast, llm.Request{
+		System: "Distill the following earlier conversation into a concise, structured summary preserving key decisions, facts, numbers, and user preferences.",
+		Messages: []llm.Message{
+			{Role: "user", Content: transcript.String()},
+		},
+		MaxTokens: 600,
+	}, nil)
+	if err == nil && strings.TrimSpace(resp.Text) != "" {
+		var vec []float32
+		if vecs, eErr := h.llmRouter.Embed(ctx, []string{resp.Text}); eErr == nil && len(vecs) > 0 {
+			vec = vecs[0]
+		}
+		_, _ = h.store.AddMemory(ctx, t.ID, "summary", resp.Text, vec)
+		slog.Info("compacted topic context", "topic", t.Slug, "older_msgs", len(older))
+	}
+	return recent
+}
+
+func (h *Harness) offloadIfLarge(topicID uuid.UUID, toolName, content string) string {
+	const maxInline = 16 * 1024
+	if len(content) <= maxInline {
+		return content
+	}
+	scratchDir := filepath.Join(h.cfg.DataDir, "topics", topicID.String(), "scratch")
+	_ = os.MkdirAll(scratchDir, 0o755)
+	filename := fmt.Sprintf("%s-%d.txt", toolName, time.Now().UnixMilli())
+	fullPath := filepath.Join(scratchDir, filename)
+	_ = os.WriteFile(fullPath, []byte(content), 0o644)
+	return content[:maxInline] + fmt.Sprintf("\n\n...[Output truncated (%d bytes total); full output saved at %s]", len(content), fullPath)
+}
+
+func fetchWebText(ctx context.Context, targetURL string) (string, error) {
+	if !strings.HasPrefix(targetURL, "http://") && !strings.HasPrefix(targetURL, "https://") {
+		return "", fmt.Errorf("invalid URL scheme")
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, targetURL, nil)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("User-Agent", "kurokoAI/1.0")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 48*1024))
+	if err != nil {
+		return "", err
+	}
+	return string(body), nil
+}
+
+func truncatePreview(s string, maxChars int) string {
+	if len(s) <= maxChars {
+		return s
+	}
+	return s[:maxChars] + "..."
+}

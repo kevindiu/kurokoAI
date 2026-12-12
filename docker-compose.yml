@@ -1,0 +1,46 @@
+services:
+  postgres:
+    image: pgvector/pgvector:pg18
+    restart: unless-stopped
+    shm_size: 1g
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-kuroko}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-kuroko_secret_change_me}
+      POSTGRES_DB: ${POSTGRES_DB:-kuroko}
+    volumes:
+      - pgdata:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-kuroko} -d ${POSTGRES_DB:-kuroko}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  kuroko:
+    build: .
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      PORT: "8080"
+      DATABASE_URL: "postgres://${POSTGRES_USER:-kuroko}:${POSTGRES_PASSWORD:-kuroko_secret_change_me}@postgres:5432/${POSTGRES_DB:-kuroko}?sslmode=disable"
+      DATA_DIR: /data
+      SOCKET_DIR: /tmp/kuroko/apps
+      KUROKO_REPO_ROOT: /app
+      KUROKO_OFFLINE_BUILD: "true"
+      # Optional personal login password (leave empty for passwordless local use)
+      KUROKO_PASSWORD: ${KUROKO_PASSWORD:-}
+      # Optional bootstrap LLM API keys (you can also configure/change all providers anytime in the Settings UI)
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://host.docker.internal:11434/v1}
+    volumes:
+      - kuroko_data:/data
+
+volumes:
+  pgdata:
+  kuroko_data:
