@@ -9,6 +9,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"github.com/jackc/pgx/v5"
 )
 
 // EmitStateChange notifies the kurokoAI harness of a user interaction inside the Web App
@@ -55,7 +57,7 @@ func (a *App) ListenNotify(ctx context.Context, channel string, onNotify func(pa
 	}
 	defer conn.Release()
 
-	if _, err := conn.Exec(ctx, "LISTEN "+channel); err != nil {
+	if _, err := conn.Exec(ctx, "LISTEN "+pgx.Identifier{channel}.Sanitize()); err != nil {
 		return err
 	}
 	for {

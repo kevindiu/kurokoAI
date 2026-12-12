@@ -19,9 +19,9 @@ import (
 )
 
 func (s *Server) registerPlatformRoutes() {
-	// Internal controlled AI & Notify RPCs for Topic Apps (rate-limited, zero API keys exposed)
-	s.mux.HandleFunc("POST /internal/ai", s.handleInternalAI)
-	s.mux.HandleFunc("POST /internal/notify", s.handleInternalNotify)
+	// Internal controlled AI & Notify RPCs for Topic Apps (loopback-only, rate-limited, zero API keys exposed)
+	s.mux.HandleFunc("POST /internal/ai", requireLoopback(s.handleInternalAI))
+	s.mux.HandleFunc("POST /internal/notify", requireLoopback(s.handleInternalNotify))
 
 	// External Inbound Webhooks per Topic (/hooks/{slug}/{token})
 	s.mux.HandleFunc("POST /hooks/{slug}/{token}", s.handleInboundWebhook)
@@ -238,7 +238,7 @@ func (s *Server) audit(r *http.Request, topicID *uuid.UUID, actor, action, targe
 			ip = r.RemoteAddr
 		}
 	}
-	go func() {
+	s.runBG(func() {
 		_ = s.store.AddAuditLog(context.Background(), db.AuditLog{
 			TopicID: topicID,
 			Actor:   actor,
@@ -247,7 +247,7 @@ func (s *Server) audit(r *http.Request, topicID *uuid.UUID, actor, action, targe
 			Detail:  detail,
 			IP:      ip,
 		})
-	}()
+	})
 }
 
 // --- Inbound Webhooks (/hooks/{slug}/{token}) ---
@@ -285,12 +285,16 @@ func (s *Server) handleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// agent_prompt webhook: trigger the Topic's Agent asynchronously
-	go func(topicID uuid.UUID, hookName, instruction, payload string) {
+	topicID := t.ID
+	hookName := wh.Name
+	instruction := wh.TargetPath
+	payload := string(rawBody)
+	s.runBG(func() {
 		bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		msg := fmt.Sprintf("[Inbound Webhook: %s]\nInstruction: %s\nPayload:\n%s", hookName, instruction, payload)
 		_ = s.harness.RunTurn(bgCtx, harness.ChatRequest{TopicID: &topicID, Message: msg}, func(harness.AGUIEvent) {})
-	}(t.ID, wh.Name, wh.TargetPath, string(rawBody))
+	})
 
 	writeJSON(w, http.StatusAccepted, map[string]any{"accepted": true, "webhook": wh.Name})
 }

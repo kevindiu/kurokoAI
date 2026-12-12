@@ -131,4 +131,5 @@ func main() {
 	shutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	_ = httpServer.Shutdown(shutCtx)
+	srv.WaitBackground(5 * time.Second)
 }

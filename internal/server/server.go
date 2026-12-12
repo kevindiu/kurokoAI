@@ -12,6 +12,7 @@ import (
 	"io"
 	"io/fs"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -49,6 +50,7 @@ type Server struct {
 	notifyLimiter *SlidingRateLimiter
 	mux           *http.ServeMux
 	sessionKey    []byte
+	bgWG          sync.WaitGroup
 }
 
 func New(
@@ -97,13 +99,60 @@ func (s *Server) Handler() http.Handler {
 	return s.mux
 }
 
+func (s *Server) runBG(fn func()) {
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		fn()
+	}()
+}
+
+// WaitBackground waits for in-flight background tasks (audit logs, webhook/event-bus deliveries) up to timeout.
+func (s *Server) WaitBackground(timeout time.Duration) {
+	done := make(chan struct{})
+	go func() {
+		s.bgWG.Wait()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(timeout):
+		slog.Warn("timed out waiting for background server tasks on shutdown")
+	}
+}
+
+func isHTTPS(r *http.Request) bool {
+	return r.TLS != nil || strings.EqualFold(r.Header.Get("X-Forwarded-Proto"), "https")
+}
+
+// requireLoopback restricts /internal/* RPC endpoints strictly to direct loopback connections
+// from local Topic App subprocesses (blocking external clients and reverse-proxied requests).
+func requireLoopback(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Forwarded-For") != "" || r.Header.Get("Forwarded") != "" {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "internal endpoint rejects proxied requests"})
+			return
+		}
+		host := r.RemoteAddr
+		if h, _, err := net.SplitHostPort(r.RemoteAddr); err == nil {
+			host = h
+		}
+		ip := net.ParseIP(host)
+		if ip == nil || !ip.IsLoopback() {
+			writeJSON(w, http.StatusForbidden, map[string]any{"error": "internal endpoint restricted to loopback"})
+			return
+		}
+		next(w, r)
+	}
+}
+
 func (s *Server) registerRoutes() {
 	// 1. Shared offline assets for all generated Go Topic Apps (/assets/datastar.js, /assets/appkit.css)
 	assetsFS, _ := fs.Sub(web.AssetsFS, "assets")
 	s.mux.Handle("GET /assets/", http.StripPrefix("/assets/", http.FileServer(http.FS(assetsFS))))
 
-	// 2. Internal callback for Topic App -> Harness live state sync
-	s.mux.HandleFunc("POST /internal/app-event", s.handleInternalAppEvent)
+	// 2. Internal callback for Topic App -> Harness live state sync (loopback-only)
+	s.mux.HandleFunc("POST /internal/app-event", requireLoopback(s.handleInternalAppEvent))
 
 	// 3. Health & Auth endpoints
 	s.mux.HandleFunc("GET /api/health", s.handleHealth)
@@ -219,6 +268,7 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		Value:    s.signToken("authenticated"),
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPS(r),
 		SameSite: http.SameSiteLaxMode,
 		MaxAge:   86400 * 30,
 	})
@@ -231,6 +281,7 @@ func (s *Server) handleAuthLogout(w http.ResponseWriter, r *http.Request) {
 		Value:    "",
 		Path:     "/",
 		HttpOnly: true,
+		Secure:   isHTTPS(r),
 		MaxAge:   -1,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"authenticated": false})
@@ -849,6 +900,7 @@ func (s *Server) handleTopicAppProxy(w http.ResponseWriter, r *http.Request) {
 					Value:    s.signToken("share:" + t.Slug + ":" + t.ShareToken),
 					Path:     "/apps/" + t.Slug,
 					HttpOnly: true,
+					Secure:   isHTTPS(r),
 					SameSite: http.SameSiteLaxMode,
 					MaxAge:   86400 * 7,
 				})

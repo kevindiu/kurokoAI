@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useState } from "react";
 import {
   api,
   streamAGUIChat,
@@ -10,9 +10,14 @@ import {
 } from "@/lib/api";
 import { Button, Input, Modal } from "@/components/ui/primitives";
 import { TopicHome } from "@/components/TopicHome";
-import { FleetDashboard } from "@/components/FleetDashboard";
 import { WorkspaceView, type LiveTrace } from "@/components/WorkspaceView";
-import { SettingsModal } from "@/components/SettingsModal";
+
+const FleetDashboard = lazy(() =>
+  import("@/components/FleetDashboard").then((m) => ({ default: m.FleetDashboard }))
+);
+const SettingsModal = lazy(() =>
+  import("@/components/SettingsModal").then((m) => ({ default: m.SettingsModal }))
+);
 import {
   Activity,
   AppWindow,
@@ -517,12 +522,20 @@ export function App() {
         )}
 
         {activePage === "fleet" ? (
-          <FleetDashboard
-            onSelectTopic={(id) => {
-              setSelectedTopicId(id);
-              setActivePage("topic");
-            }}
-          />
+          <Suspense
+            fallback={
+              <div className="flex flex-1 items-center justify-center text-xs text-slate-400">
+                Loading Fleet Dashboard...
+              </div>
+            }
+          >
+            <FleetDashboard
+              onSelectTopic={(id) => {
+                setSelectedTopicId(id);
+                setActivePage("topic");
+              }}
+            />
+          </Suspense>
         ) : selectedTopicId && detail ? (
           <WorkspaceView
             detail={detail}
@@ -598,11 +611,15 @@ export function App() {
         </div>
       </Modal>
 
-      <SettingsModal
-        open={settingsOpen}
-        onClose={() => setSettingsOpen(false)}
-        onSaved={(s) => setDeveloperMode(s.developer_mode)}
-      />
+      {settingsOpen && (
+        <Suspense fallback={null}>
+          <SettingsModal
+            open={settingsOpen}
+            onClose={() => setSettingsOpen(false)}
+            onSaved={(s) => setDeveloperMode(s.developer_mode)}
+          />
+        </Suspense>
+      )}
     </div>
   );
 }

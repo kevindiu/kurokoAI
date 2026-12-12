@@ -3,6 +3,7 @@ package appruntime
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -341,32 +342,42 @@ func readProcessRSSKB(pid int) int64 {
 	return v
 }
 
-// ValidateAppToken checks whether a callback token matches an active running subprocess.
+// ValidateAppToken checks whether a callback token matches an active production or preview subprocess
+// for the given topic slug using constant-time comparison.
 func (m *Manager) ValidateAppToken(slug, token string) bool {
 	if slug == "" || token == "" {
 		return false
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	p, ok := m.procs[slug]
-	return ok && p.token == token
+	for _, key := range []string{slug, slug + "~preview"} {
+		if p, ok := m.procs[key]; ok && subtle.ConstantTimeCompare([]byte(p.token), []byte(token)) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // EnsureRunning wakes a topic's Go subprocess over a Unix socket if it is sleeping, returning its socket path.
 func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, error) {
-	lock := m.slugLock(topic.Slug)
+	return m.ensureProcess(ctx, topic, topic.Slug, m.CurrentBinary(topic.Slug), "/apps/"+topic.Slug, true)
+}
+
+// ensureProcess starts (or returns an already running) Unix-socket subprocess for either production or preview.
+func (m *Manager) ensureProcess(ctx context.Context, topic *db.Topic, procKey, binPath, basePath string, trackCircuit bool) (string, error) {
+	lock := m.slugLock(procKey)
 	lock.Lock()
 	defer lock.Unlock()
 
 	m.mu.Lock()
-	if m.circuitOpen[topic.Slug] {
+	if trackCircuit && m.circuitOpen[procKey] {
 		m.mu.Unlock()
 		return "", ErrCircuitOpen
 	}
-	if p, ok := m.procs[topic.Slug]; ok {
+	if p, ok := m.procs[procKey]; ok {
 		select {
 		case <-p.done:
-			delete(m.procs, topic.Slug)
+			delete(m.procs, procKey)
 		default:
 			p.lastUsed = time.Now()
 			sock := p.socketPath
@@ -376,9 +387,8 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 	}
 	m.mu.Unlock()
 
-	binPath := m.CurrentBinary(topic.Slug)
 	if _, err := os.Stat(binPath); err != nil {
-		return "", fmt.Errorf("topic app binary not found for %q: %w", topic.Slug, err)
+		return "", fmt.Errorf("topic app binary not found for %q: %w", procKey, err)
 	}
 
 	creds, err := m.store.ProvisionTopicDB(ctx, topic)
@@ -386,7 +396,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		return "", fmt.Errorf("provision topic db: %w", err)
 	}
 
-	sockPath := filepath.Join(m.cfg.SocketDir, topic.Slug+".sock")
+	sockPath := filepath.Join(m.cfg.SocketDir, procKey+".sock")
 	_ = os.Remove(sockPath)
 	token := newToken()
 
@@ -408,7 +418,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		"APP_PG_MAX_CONNS=" + strconv.Itoa(rp.AppPGMaxConns),
 		"APP_MAX_BLOB_MB=" + strconv.Itoa(rp.MaxBlobMB),
 		"APP_SOCKET=" + sockPath,
-		"APP_BASE_PATH=/apps/" + topic.Slug,
+		"APP_BASE_PATH=" + basePath,
 		"APP_DATABASE_URL=" + creds.DSN,
 		"APP_BLOB_DIR=" + blobDir,
 		"APP_TOKEN=" + token,
@@ -434,12 +444,12 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		if logFile != nil {
 			_ = logFile.Close()
 		}
-		return "", fmt.Errorf("start topic app %q: %w", topic.Slug, err)
+		return "", fmt.Errorf("start topic app %q: %w", procKey, err)
 	}
 
 	now := time.Now()
 	proc := &managedProc{
-		slug:       topic.Slug,
+		slug:       procKey,
 		socketPath: sockPath,
 		token:      token,
 		cmd:        cmd,
@@ -455,28 +465,32 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		}
 		close(proc.done)
 		m.mu.Lock()
-		wasStopping := m.stopping[topic.Slug]
-		if cur, ok := m.procs[topic.Slug]; ok && cur == proc {
-			delete(m.procs, topic.Slug)
+		wasStopping := m.stopping[procKey]
+		if cur, ok := m.procs[procKey]; ok && cur == proc {
+			delete(m.procs, procKey)
 		}
 		m.mu.Unlock()
-		if !wasStopping && waitErr != nil {
-			m.recordUnexpectedExit(topic.Slug)
+		if trackCircuit && !wasStopping && waitErr != nil {
+			m.recordUnexpectedExit(procKey)
 		}
 	}()
 
 	if err := WaitForSocketHealth(ctx, sockPath, proc.done, 5*time.Second); err != nil {
 		_ = cmd.Process.Kill()
-		m.recordUnexpectedExit(topic.Slug)
-		return "", fmt.Errorf("topic app %q failed health check: %w", topic.Slug, err)
+		if trackCircuit {
+			m.recordUnexpectedExit(procKey)
+		}
+		return "", fmt.Errorf("topic app %q failed health check: %w", procKey, err)
 	}
 
 	m.mu.Lock()
-	m.procs[topic.Slug] = proc
-	m.coldStarts[topic.Slug]++
+	m.procs[procKey] = proc
+	if trackCircuit {
+		m.coldStarts[procKey]++
+	}
 	m.mu.Unlock()
 
-	slog.Info("topic app cold-started", "slug", topic.Slug, "socket", sockPath)
+	slog.Info("topic app cold-started", "slug", procKey, "socket", sockPath)
 	return sockPath, nil
 }
 
@@ -528,117 +542,18 @@ func (m *Manager) StopPreview(slug string) {
 // EnsurePreviewRunning wakes the topic's staging preview binary (/apps/{slug}~preview/) over a Unix socket.
 func (m *Manager) EnsurePreviewRunning(ctx context.Context, topic *db.Topic) (string, error) {
 	key := topic.Slug + "~preview"
-	lock := m.slugLock(key)
-	lock.Lock()
-	defer lock.Unlock()
-
-	m.mu.Lock()
-	if p, ok := m.procs[key]; ok {
-		select {
-		case <-p.done:
-			delete(m.procs, key)
-		default:
-			p.lastUsed = time.Now()
-			sock := p.socketPath
-			m.mu.Unlock()
-			return sock, nil
-		}
-	}
-	m.mu.Unlock()
-
-	binPath := filepath.Join(m.PreviewDir(topic.Slug), "app.bin")
-	if _, err := os.Stat(binPath); err != nil {
-		return "", fmt.Errorf("preview binary not found for %q: %w", topic.Slug, err)
-	}
-	creds, err := m.store.ProvisionTopicDB(ctx, topic)
-	if err != nil {
-		return "", fmt.Errorf("provision topic db: %w", err)
-	}
-
-	sockPath := filepath.Join(m.cfg.SocketDir, key+".sock")
-	_ = os.Remove(sockPath)
-	token := newToken()
-	blobDir := m.BlobDir(topic.Slug)
-	_ = os.MkdirAll(blobDir, 0o755)
-
-	memLimit := m.cfg.AppMemLimit
-	if memLimit == "" {
-		memLimit = "128MiB"
-	}
-
-	cmd := exec.Command(binPath)
-	cmd.Dir = filepath.Dir(binPath)
-	env := []string{
-		"PATH=" + os.Getenv("PATH"),
-		"HOME=" + os.TempDir(),
-		"GOMEMLIMIT=" + memLimit,
-		"APP_SOCKET=" + sockPath,
-		"APP_BASE_PATH=/apps/" + key,
-		"APP_DATABASE_URL=" + creds.DSN,
-		"APP_BLOB_DIR=" + blobDir,
-		"APP_TOKEN=" + token,
-		"APP_SLUG=" + topic.Slug,
-		"HARNESS_INTERNAL_URL=http://127.0.0.1:" + m.cfg.Port,
-	}
-	if m.store != nil {
-		if secrets, err := m.store.ListTopicSecrets(ctx, topic.ID, true); err == nil {
-			for _, sec := range secrets {
-				env = append(env, "SECRET_"+sec.Key+"="+sec.Value)
-			}
-		}
-	}
-	cmd.Env = env
-
-	logFile, _ := os.OpenFile(m.LogFile(topic.Slug), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
-	if logFile != nil {
-		cmd.Stdout = logFile
-		cmd.Stderr = logFile
-	}
-	if err := cmd.Start(); err != nil {
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		return "", err
-	}
-
-	now := time.Now()
-	proc := &managedProc{
-		slug:       key,
-		socketPath: sockPath,
-		token:      token,
-		cmd:        cmd,
-		startedAt:  now,
-		lastUsed:   now,
-		done:       make(chan struct{}),
-	}
-	go func() {
-		_ = cmd.Wait()
-		if logFile != nil {
-			_ = logFile.Close()
-		}
-		close(proc.done)
-		m.mu.Lock()
-		if cur, ok := m.procs[key]; ok && cur == proc {
-			delete(m.procs, key)
-		}
-		m.mu.Unlock()
-	}()
-
-	if err := WaitForSocketHealth(ctx, sockPath, proc.done, 5*time.Second); err != nil {
-		_ = cmd.Process.Kill()
-		return "", err
-	}
-	m.mu.Lock()
-	m.procs[key] = proc
-	m.mu.Unlock()
-	return sockPath, nil
+	return m.ensureProcess(ctx, topic, key, filepath.Join(m.PreviewDir(topic.Slug), "app.bin"), "/apps/"+key, false)
 }
 
 // ServePreviewSubPath reverse-proxies /apps/{slug}~preview/... to the staging preview subprocess with Path-Scoped CSP.
 func (m *Manager) ServePreviewSubPath(w http.ResponseWriter, r *http.Request, topic *db.Topic) {
 	prefix := "/apps/" + topic.Slug + "~preview"
 	if r.URL.Path == prefix {
-		http.Redirect(w, r, prefix+"/", http.StatusTemporaryRedirect)
+		target := prefix + "/"
+		if r.URL.RawQuery != "" {
+			target += "?" + r.URL.RawQuery
+		}
+		http.Redirect(w, r, target, http.StatusTemporaryRedirect)
 		return
 	}
 	sock, err := m.EnsurePreviewRunning(r.Context(), topic)
@@ -646,26 +561,7 @@ func (m *Manager) ServePreviewSubPath(w http.ResponseWriter, r *http.Request, to
 		http.Error(w, "Preview unavailable: "+err.Error(), http.StatusBadGateway)
 		return
 	}
-	origin := requestOrigin(r)
-	appOriginPrefix := origin + prefix + "/"
-	csp := fmt.Sprintf(
-		"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src %s; form-action %s; frame-ancestors 'self'",
-		appOriginPrefix, appOriginPrefix,
-	)
-	targetURL, _ := url.Parse("http://unix")
-	proxy := httputil.NewSingleHostReverseProxy(targetURL)
-	proxy.FlushInterval = -1
-	proxy.Transport = &http.Transport{
-		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
-			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", sock)
-		},
-	}
-	proxy.ModifyResponse = func(resp *http.Response) error {
-		resp.Header.Set("Content-Security-Policy", csp)
-		resp.Header.Set("X-Content-Type-Options", "nosniff")
-		return nil
-	}
-	http.StripPrefix(prefix, proxy).ServeHTTP(w, r)
+	m.serveProxy(w, r, sock, prefix, topic.Slug+"~preview")
 }
 
 // StopAll terminates all running topic subprocesses on server shutdown.
@@ -800,6 +696,10 @@ func (m *Manager) ServeSubPath(w http.ResponseWriter, r *http.Request, topic *db
 		return
 	}
 
+	m.serveProxy(w, r, sock, prefix, topic.Slug)
+}
+
+func (m *Manager) serveProxy(w http.ResponseWriter, r *http.Request, sock, prefix, logSlug string) {
 	origin := requestOrigin(r)
 	appOriginPrefix := origin + prefix + "/"
 	// Path-scoped CSP: restricts fetch/SSE/forms strictly to /apps/{slug}/ and blocks /api/*
@@ -822,7 +722,7 @@ func (m *Manager) ServeSubPath(w http.ResponseWriter, r *http.Request, topic *db
 		return nil
 	}
 	proxy.ErrorHandler = func(rw http.ResponseWriter, _ *http.Request, proxyErr error) {
-		slog.Warn("app proxy error", "slug", topic.Slug, "err", proxyErr)
+		slog.Warn("app proxy error", "slug", logSlug, "err", proxyErr)
 		http.Error(rw, "App proxy error: "+proxyErr.Error(), http.StatusBadGateway)
 	}
 

@@ -1,18 +1,31 @@
-import { useEffect, useState } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { api, type AppVersion, type TableSchema, type Topic } from "@/lib/api";
 import { Badge, Button } from "@/components/ui/primitives";
-import { TopicJobsPanel } from "@/components/TopicJobsPanel";
-import {
-  GitPanel,
-  RuntimeLogsPanel,
-  SQLPlaygroundPanel,
-  SecretsWebhooksPanel,
-} from "@/components/TopicOpsPanel";
-import {
-  BlobsPanel,
-  CodeIDEPanel,
-  EventBusPanel,
-} from "@/components/TopicPaaSPanels";
+
+const TopicJobsPanel = lazy(() =>
+  import("@/components/TopicJobsPanel").then((m) => ({ default: m.TopicJobsPanel }))
+);
+const GitPanel = lazy(() =>
+  import("@/components/TopicOpsPanel").then((m) => ({ default: m.GitPanel }))
+);
+const RuntimeLogsPanel = lazy(() =>
+  import("@/components/TopicOpsPanel").then((m) => ({ default: m.RuntimeLogsPanel }))
+);
+const SQLPlaygroundPanel = lazy(() =>
+  import("@/components/TopicOpsPanel").then((m) => ({ default: m.SQLPlaygroundPanel }))
+);
+const SecretsWebhooksPanel = lazy(() =>
+  import("@/components/TopicOpsPanel").then((m) => ({ default: m.SecretsWebhooksPanel }))
+);
+const BlobsPanel = lazy(() =>
+  import("@/components/TopicPaaSPanels").then((m) => ({ default: m.BlobsPanel }))
+);
+const CodeIDEPanel = lazy(() =>
+  import("@/components/TopicPaaSPanels").then((m) => ({ default: m.CodeIDEPanel }))
+);
+const EventBusPanel = lazy(() =>
+  import("@/components/TopicPaaSPanels").then((m) => ({ default: m.EventBusPanel }))
+);
 import {
   Check,
   Clock,
@@ -302,76 +315,84 @@ export function AppCanvas({
           />
         )}
 
-        {view === "jobs" && <TopicJobsPanel topic={topic} />}
+        <Suspense
+          fallback={
+            <div className="flex h-full items-center justify-center text-xs text-slate-400">
+              Loading panel...
+            </div>
+          }
+        >
+          {view === "jobs" && <TopicJobsPanel topic={topic} />}
 
-        {view === "history" && (
-          <div className="h-full overflow-y-auto p-4 space-y-2.5">
-            {versions.map((v) => (
-              <div
-                key={v.id}
-                className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3.5"
-              >
-                <div>
-                  <div className="flex items-center gap-2">
-                    <span className="font-semibold text-sm text-slate-900">
-                      Version v{v.version}
-                    </span>
-                    {v.version === topic.app_version && <Badge variant="success">Active</Badge>}
-                    {v.status === "failed" && <Badge variant="warn">Failed</Badge>}
+          {view === "history" && (
+            <div className="h-full overflow-y-auto p-4 space-y-2.5">
+              {versions.map((v) => (
+                <div
+                  key={v.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 p-3.5"
+                >
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span className="font-semibold text-sm text-slate-900">
+                        Version v{v.version}
+                      </span>
+                      {v.version === topic.app_version && <Badge variant="success">Active</Badge>}
+                      {v.status === "failed" && <Badge variant="warn">Failed</Badge>}
+                    </div>
+                    <p className="text-xs text-slate-500 mt-1">{v.changelog}</p>
                   </div>
-                  <p className="text-xs text-slate-500 mt-1">{v.changelog}</p>
-                </div>
-                {v.status === "ready" && v.version !== topic.app_version && (
-                  <div className="flex items-center gap-1.5">
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={rollingBack === v.version}
-                      onClick={() => handleRollback(v.version, false)}
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" /> Code Only
-                    </Button>
-                    {v.has_db_backup && (
+                  {v.status === "ready" && v.version !== topic.app_version && (
+                    <div className="flex items-center gap-1.5">
                       <Button
-                        variant="secondary"
+                        variant="outline"
                         size="sm"
                         disabled={rollingBack === v.version}
-                        onClick={() => handleRollback(v.version, true)}
+                        onClick={() => handleRollback(v.version, false)}
                       >
-                        <Database className="h-3.5 w-3.5" /> + DB Backup
+                        <RotateCcw className="h-3.5 w-3.5" /> Code Only
                       </Button>
-                    )}
-                  </div>
-                )}
-              </div>
-            ))}
-          </div>
-        )}
+                      {v.has_db_backup && (
+                        <Button
+                          variant="secondary"
+                          size="sm"
+                          disabled={rollingBack === v.version}
+                          onClick={() => handleRollback(v.version, true)}
+                        >
+                          <Database className="h-3.5 w-3.5" /> + DB Backup
+                        </Button>
+                      )}
+                    </div>
+                  )}
+                </div>
+              ))}
+            </div>
+          )}
 
-        {view === "db" && (
-          <SQLPlaygroundPanel topic={topic} tables={tables} developerMode={developerMode} />
-        )}
+          {view === "db" && (
+            <SQLPlaygroundPanel topic={topic} tables={tables} developerMode={developerMode} />
+          )}
 
-        {view === "blobs" && <BlobsPanel topic={topic} />}
+          {view === "blobs" && <BlobsPanel topic={topic} />}
 
-        {view === "events" && <EventBusPanel topic={topic} allTopics={allTopics} />}
+          {view === "events" && <EventBusPanel topic={topic} allTopics={allTopics} />}
 
-        {view === "git" && <GitPanel topic={topic} />}
+          {view === "git" && <GitPanel topic={topic} />}
 
-        {view === "logs" && <RuntimeLogsPanel topic={topic} />}
+          {view === "logs" && <RuntimeLogsPanel topic={topic} />}
 
-        {view === "secrets" && <SecretsWebhooksPanel topic={topic} />}
+          {view === "secrets" && <SecretsWebhooksPanel topic={topic} />}
 
-        {view === "code" && (
-          <CodeIDEPanel
-            topic={topic}
-            onDeployed={(isPreview) => {
-              setLocalReload((n) => n + 1);
-              onTopicUpdated();
-              setView(isPreview ? "preview" : "app");
-            }}
-          />
-        )}
+          {view === "code" && (
+            <CodeIDEPanel
+              topic={topic}
+              onDeployed={(isPreview) => {
+                setLocalReload((n) => n + 1);
+                onTopicUpdated();
+                setView(isPreview ? "preview" : "app");
+              }}
+            />
+          )}
+        </Suspense>
       </div>
     </div>
   );

@@ -18,8 +18,8 @@ import (
 )
 
 func (s *Server) registerPaaSRoutes() {
-	// Internal Cross-Topic Event Bus RPC (POST /internal/event)
-	s.mux.HandleFunc("POST /internal/event", s.handleInternalEvent)
+	// Internal Cross-Topic Event Bus RPC (loopback-only: POST /internal/event)
+	s.mux.HandleFunc("POST /internal/event", requireLoopback(s.handleInternalEvent))
 
 	// Fleet Control Plane Dashboard
 	s.mux.Handle("GET /api/fleet", s.requireAuth(http.HandlerFunc(s.handleGetFleet)))
@@ -286,7 +286,7 @@ func (s *Server) dispatchTopicEvent(ctx context.Context, source *db.Topic, event
 
 		subCopy := sub
 		targetCopy := *target
-		go func() {
+		s.runBG(func() {
 			bgCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 			defer cancel()
 			if subCopy.TargetAction == "app_webhook" && targetCopy.AppStatus == "ready" {
@@ -303,7 +303,7 @@ func (s *Server) dispatchTopicEvent(ctx context.Context, source *db.Topic, event
 			msg := fmt.Sprintf("[Cross-Topic Event `%s` from @%s]\nInstruction: %s\nPayload:\n%s",
 				eventType, source.Slug, subCopy.TargetPayload, string(payload))
 			_ = s.harness.RunTurn(bgCtx, harness.ChatRequest{TopicID: &tid, Message: msg}, func(harness.AGUIEvent) {})
-		}()
+		})
 	}
 
 	_, _ = s.store.RecordTopicEvent(ctx, source.ID, eventType, payload, delivered)

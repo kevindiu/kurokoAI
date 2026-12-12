@@ -124,3 +124,28 @@ func TestCrashLoopCircuitBreaker(t *testing.T) {
 		t.Fatal("expected circuit breaker to be closed after ResetCircuit")
 	}
 }
+
+func TestValidateAppToken_ProdAndPreview(t *testing.T) {
+	mgr := &Manager{
+		procs: map[string]*managedProc{
+			"budget":         {slug: "budget", token: "prod-secret-token"},
+			"budget~preview": {slug: "budget~preview", token: "preview-secret-token"},
+		},
+	}
+
+	if !mgr.ValidateAppToken("budget", "prod-secret-token") {
+		t.Fatal("expected production token to validate")
+	}
+	if !mgr.ValidateAppToken("budget", "preview-secret-token") {
+		t.Fatal("expected preview token to validate for the same APP_SLUG")
+	}
+	if mgr.ValidateAppToken("budget", "wrong-token") {
+		t.Fatal("expected wrong token to be rejected")
+	}
+	if mgr.ValidateAppToken("other", "prod-secret-token") {
+		t.Fatal("expected token from another topic to be rejected")
+	}
+	if mgr.ValidateAppToken("", "prod-secret-token") || mgr.ValidateAppToken("budget", "") {
+		t.Fatal("expected empty slug or empty token to be rejected")
+	}
+}

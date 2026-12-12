@@ -17,14 +17,18 @@ import (
 // and all sibling topic databases.
 func (s *Store) ProvisionTopicDB(ctx context.Context, topic *Topic) (*TopicDBCredentials, error) {
 	if topic.AppDBName != "" && topic.AppDBRole != "" && topic.AppDBPass != "" {
-		dsn, err := buildTopicDSN(s.adminDSN, topic.AppDBRole, topic.AppDBPass, topic.AppDBName)
+		plainPass, err := decryptSecret(s.encryptionKey(), topic.AppDBPass)
+		if err != nil {
+			return nil, fmt.Errorf("decrypt topic db password: %w", err)
+		}
+		dsn, err := buildTopicDSN(s.adminDSN, topic.AppDBRole, plainPass, topic.AppDBName)
 		if err != nil {
 			return nil, err
 		}
 		return &TopicDBCredentials{
 			DBName: topic.AppDBName,
 			Role:   topic.AppDBRole,
-			Pass:   topic.AppDBPass,
+			Pass:   plainPass,
 			DSN:    dsn,
 		}, nil
 	}

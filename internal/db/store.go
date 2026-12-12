@@ -520,9 +520,13 @@ func (s *Store) UpdateTopicAppState(ctx context.Context, id uuid.UUID, status st
 }
 
 func (s *Store) SaveTopicDBCreds(ctx context.Context, id uuid.UUID, dbName, dbRole, dbPass string) error {
-	_, err := s.pool.Exec(ctx, `
+	encPass, err := encryptSecret(s.encryptionKey(), dbPass)
+	if err != nil {
+		return err
+	}
+	_, err = s.pool.Exec(ctx, `
 		UPDATE topics SET app_db_name = $2, app_db_role = $3, app_db_pass = $4, updated_at = NOW() WHERE id = $1
-	`, id, dbName, dbRole, dbPass)
+	`, id, dbName, dbRole, encPass)
 	return err
 }
 
