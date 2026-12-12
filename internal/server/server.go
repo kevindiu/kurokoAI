@@ -233,9 +233,12 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":    "ok",
-		"pgvector":  s.store.HasVector(),
-		"timestamp": time.Now().UTC(),
+		"status":     "ok",
+		"version":    config.Version,
+		"commit":     config.Commit,
+		"build_date": config.BuildDate,
+		"pgvector":   s.store.HasVector(),
+		"timestamp":  time.Now().UTC(),
 	})
 }
 

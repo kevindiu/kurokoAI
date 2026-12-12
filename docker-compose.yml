@@ -16,6 +16,7 @@ services:
       retries: 10
 
   kuroko:
+    image: ghcr.io/kevindiu/kurokoai:${KUROKO_VERSION:-latest}
     build: .
     restart: unless-stopped
     depends_on:

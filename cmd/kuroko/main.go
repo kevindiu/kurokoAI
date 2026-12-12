@@ -116,6 +116,8 @@ func main() {
 
 	go func() {
 		slog.Info("kurokoAI is ready",
+			"version", config.Version,
+			"commit", config.Commit,
 			"addr", "http://localhost:"+cfg.Port,
 			"pgvector", store.HasVector(),
 			"data_dir", cfg.DataDir,

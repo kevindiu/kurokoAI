@@ -1,0 +1,16 @@
+.git
+.github
+bin/
+data/
+tmp/
+dist/
+coverage.out
+coverage.html
+.env
+.env.*
+web/node_modules
+web/dist
+*.tsbuildinfo
+.DS_Store
+.idea
+.vscode
