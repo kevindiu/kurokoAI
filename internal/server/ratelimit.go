@@ -22,6 +22,16 @@ func NewSlidingRateLimiter(limit int, window time.Duration) *SlidingRateLimiter 
 	}
 }
 
+// SetLimit hot-reloads the maximum requests allowed per window without restarting the server.
+func (l *SlidingRateLimiter) SetLimit(limit int) {
+	if limit <= 0 {
+		return
+	}
+	l.mu.Lock()
+	l.limit = limit
+	l.mu.Unlock()
+}
+
 func (l *SlidingRateLimiter) Allow(key string) bool {
 	now := time.Now()
 	cutoff := now.Add(-l.window)

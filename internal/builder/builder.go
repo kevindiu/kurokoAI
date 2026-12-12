@@ -49,9 +49,24 @@ func New(cfg *config.Config, store *db.Store, llmRouter *llm.Router, rt *apprunt
 	}
 }
 
+func (b *Builder) builderParams() config.BuilderParams {
+	if b.llmRouter != nil {
+		bp := b.llmRouter.Settings().Builder
+		if bp.MaxBuildAttempts > 0 {
+			return bp
+		}
+	}
+	offline := true
+	if b.cfg != nil {
+		offline = b.cfg.OfflineBuild
+	}
+	return config.DefaultBuilderParams(offline)
+}
+
 // BuildApp generates (or evolves) a Topic's independent Go Web App, runs deterministic QA sensors
-// with up to 3 self-healing retries, and exposes it live at /apps/{slug}/.
+// with configurable self-healing retries, and exposes it live at /apps/{slug}/.
 func (b *Builder) BuildApp(ctx context.Context, topic *db.Topic, spec, changelog string, onProgress func(stage, detail string)) (*BuildResult, error) {
+	bp := b.builderParams()
 	progress := func(stage, detail string) {
 		if onProgress != nil {
 			onProgress(stage, detail)
@@ -76,7 +91,7 @@ func (b *Builder) BuildApp(ctx context.Context, topic *db.Topic, spec, changelog
 	}
 
 	// Best-effort pre-upgrade pg_dump snapshot so rollback can optionally restore schema/data
-	if topic.AppVersion > 0 {
+	if bp.PreUpgradeDBSnapshot && topic.AppVersion > 0 {
 		b.snapshotTopicDB(ctx, topic, filepath.Join(appRoot, "releases", fmt.Sprintf("v%d", topic.AppVersion), "db_backup.sql"))
 	}
 
@@ -99,15 +114,24 @@ func (b *Builder) BuildApp(ctx context.Context, topic *db.Topic, spec, changelog
 		},
 	}
 
+	sysGuide := appBuilderSystemGuide
+	if extra := strings.TrimSpace(bp.CustomBuilderInstructions); extra != "" {
+		sysGuide += "\n\n### Custom Builder Instructions\n" + extra + "\n"
+	}
+
 	var buildLog strings.Builder
-	const maxAttempts = 4
+	maxAttempts := bp.MaxBuildAttempts
+	if maxAttempts <= 0 {
+		maxAttempts = 4
+	}
 
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
 		progress("generating_code", fmt.Sprintf("Writing Go + Datastar Web App (attempt %d/%d)...", attempt, maxAttempts))
 		resp, err := b.llmRouter.Generate(ctx, llm.RoleBuilder, llm.Request{
-			System:    appBuilderSystemGuide,
-			Messages:  messages,
-			MaxTokens: 12000,
+			System:      sysGuide,
+			Messages:    messages,
+			MaxTokens:   bp.BuilderMaxTokens,
+			Temperature: bp.BuilderTemperature,
 		}, nil)
 		if err != nil {
 			_ = b.store.UpdateTopicAppState(ctx, topic.ID, "error", topic.AppVersion)
@@ -123,15 +147,17 @@ func (b *Builder) BuildApp(ctx context.Context, topic *db.Topic, spec, changelog
 			continue
 		}
 
-		// Sensor 1: Static Go AST security & syntax validation
-		progress("verifying_ast", "Running static Go AST security & syntax checks...")
-		if astErr := validateGoAST(goCode); astErr != nil {
-			buildLog.WriteString(fmt.Sprintf("[attempt %d AST error] %v\n", attempt, astErr))
-			messages = append(messages,
-				llm.Message{Role: "assistant", Content: "```go\n" + goCode + "\n```"},
-				llm.Message{Role: "user", Content: fmt.Sprintf("Static AST check failed:\n%s\n\nFix the code and return the complete `main.go`.", astErr.Error())},
-			)
-			continue
+		// Sensor 1: Static Go AST security & syntax validation (configurable forbidden imports)
+		if bp.ASTSecurityScan {
+			progress("verifying_ast", "Running static Go AST security & syntax checks...")
+			if astErr := validateGoASTWithPolicy(goCode, bp.ForbiddenImports); astErr != nil {
+				buildLog.WriteString(fmt.Sprintf("[attempt %d AST error] %v\n", attempt, astErr))
+				messages = append(messages,
+					llm.Message{Role: "assistant", Content: "```go\n" + goCode + "\n```"},
+					llm.Message{Role: "user", Content: fmt.Sprintf("Static AST check failed:\n%s\n\nFix the code and return the complete `main.go`.", astErr.Error())},
+				)
+				continue
+			}
 		}
 
 		mainGoPath := filepath.Join(srcDir, "main.go")
@@ -417,11 +443,16 @@ func (b *Builder) writeAppGoMod(srcDir string) error {
 }
 
 func (b *Builder) compileApp(ctx context.Context, srcDir, binPath string) (string, error) {
-	buildCtx, cancel := context.WithTimeout(ctx, 45*time.Second)
+	bp := b.builderParams()
+	timeoutSec := bp.CompileTimeoutSec
+	if timeoutSec <= 0 {
+		timeoutSec = 45
+	}
+	buildCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
 	env := os.Environ()
-	if b.cfg.OfflineBuild {
+	if bp.OfflineBuild {
 		env = append(env, "GOPROXY=off")
 	}
 
@@ -478,7 +509,11 @@ func (b *Builder) smokeTestApp(ctx context.Context, topic *db.Topic, creds *db.T
 		<-done
 	}()
 
-	if err := appruntime.WaitForSocketHealth(ctx, sockPath, done, 5*time.Second); err != nil {
+	smokeSec := b.builderParams().SmokeTestTimeoutSec
+	if smokeSec <= 0 {
+		smokeSec = 5
+	}
+	if err := appruntime.WaitForSocketHealth(ctx, sockPath, done, time.Duration(smokeSec)*time.Second); err != nil {
 		return logBuf.String(), err
 	}
 
@@ -516,8 +551,13 @@ func (b *Builder) snapshotTopicDB(ctx context.Context, topic *db.Topic, outPath 
 	_ = cmd.Run()
 }
 
-// validateGoAST parses generated Go source code and enforces strict security import guardrails.
+// validateGoAST parses generated Go source code using default security import guardrails.
 func validateGoAST(code string) error {
+	return validateGoASTWithPolicy(code, config.DefaultBuilderParams(true).ForbiddenImports)
+}
+
+// validateGoASTWithPolicy parses generated Go source code and blocks any configured forbidden imports.
+func validateGoASTWithPolicy(code string, forbiddenList []string) error {
 	fset := token.NewFileSet()
 	file, err := parser.ParseFile(fset, "main.go", code, parser.ImportsOnly)
 	if err != nil {
@@ -527,20 +567,16 @@ func validateGoAST(code string) error {
 		return fmt.Errorf("expected `package main`, got `package %s`", file.Name.Name)
 	}
 
-	forbidden := map[string]bool{
-		"os/exec":      true,
-		"syscall":      true,
-		"unsafe":       true,
-		"plugin":       true,
-		"net/rpc":      true,
-		"runtime/cgo":  true,
-		"debug/elf":    true,
-		"debug/macho":  true,
+	forbidden := make(map[string]bool, len(forbiddenList))
+	for _, pkg := range forbiddenList {
+		if trimmed := strings.TrimSpace(pkg); trimmed != "" {
+			forbidden[trimmed] = true
+		}
 	}
 	for _, imp := range file.Imports {
 		pkg := strings.Trim(imp.Path.Value, `"`)
 		if forbidden[pkg] {
-			return fmt.Errorf("forbidden import %q: Topic Apps must not invoke OS commands or unsafe syscalls", pkg)
+			return fmt.Errorf("forbidden import %q: blocked by builder AST security policy", pkg)
 		}
 	}
 	return nil

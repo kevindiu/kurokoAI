@@ -119,7 +119,62 @@ type RoutingConfig struct {
 	EmbeddingModel    string `json:"embedding_model"`
 }
 
-// RuntimeSettings is persisted in PostgreSQL settings table and editable via the Settings UI.
+// HarnessParams configures the core Agent ReAct execution loop, context budgeting, and MCP/HITL behavior.
+type HarnessParams struct {
+	MaxToolSteps             int      `json:"max_tool_steps"`
+	CompactionTriggerRatio   float64  `json:"compaction_trigger_ratio"`
+	CompactionKeepRecentMsgs int      `json:"compaction_keep_recent_msgs"`
+	HistoryFetchLimit        int      `json:"history_fetch_limit"`
+	MemoryInjectLimit        int      `json:"memory_inject_limit"`
+	ToolOutputOffloadBytes   int      `json:"tool_output_offload_bytes"`
+	ChatTemperature          *float64 `json:"chat_temperature,omitempty"`
+	ChatMaxTokens            int      `json:"chat_max_tokens"`
+	CustomSystemPrompt       string   `json:"custom_system_prompt"`
+	MCPDeferredThreshold     int      `json:"mcp_deferred_threshold"`
+	HITLApprovalTimeoutSec   int      `json:"hitl_approval_timeout_sec"`
+	MaxInlineAttachments     int      `json:"max_inline_attachments"`
+	MaxAttachmentMB          int      `json:"max_attachment_mb"`
+}
+
+// TopicParams configures automatic Omni-Inbox topic classification and mid-chat drift detection.
+type TopicParams struct {
+	CandidateTopicLimit      int     `json:"candidate_topic_limit"`
+	DriftDetectionEnabled    bool    `json:"drift_detection_enabled"`
+	DriftMinMessages         int     `json:"drift_min_messages"`
+	DriftConfidenceThreshold float64 `json:"drift_confidence_threshold"`
+	ClassifierTemperature    float64 `json:"classifier_temperature"`
+}
+
+// BuilderParams configures the Go Web App Builder Sub-Agent and deterministic QA sensors.
+type BuilderParams struct {
+	MaxBuildAttempts          int      `json:"max_build_attempts"`
+	BuilderMaxTokens          int      `json:"builder_max_tokens"`
+	BuilderTemperature        *float64 `json:"builder_temperature,omitempty"`
+	CompileTimeoutSec         int      `json:"compile_timeout_sec"`
+	SmokeTestTimeoutSec       int      `json:"smoke_test_timeout_sec"`
+	OfflineBuild              bool     `json:"offline_build"`
+	ASTSecurityScan           bool     `json:"ast_security_scan"`
+	ForbiddenImports          []string `json:"forbidden_imports"`
+	PreUpgradeDBSnapshot      bool     `json:"pre_upgrade_db_snapshot"`
+	CustomBuilderInstructions string   `json:"custom_builder_instructions"`
+}
+
+// RuntimeParams configures subprocess execution, scale-to-zero, memory caps, circuit breakers, and rate limits.
+type RuntimeParams struct {
+	AppIdleTimeoutMin       int    `json:"app_idle_timeout_min"`
+	AppMemLimit             string `json:"app_mem_limit"`
+	AppPGMaxConns           int    `json:"app_pg_max_conns"`
+	MaxBlobMB               int    `json:"max_blob_mb"`
+	CircuitBreakerThreshold int    `json:"circuit_breaker_threshold"`
+	CircuitBreakerWindowSec int    `json:"circuit_breaker_window_sec"`
+	AIRPCRateLimitPerMin    int    `json:"ai_rpc_rate_limit_per_min"`
+	NotifyRateLimitPerMin   int    `json:"notify_rate_limit_per_min"`
+	CronJobTimeoutSec       int    `json:"cron_job_timeout_sec"`
+	SQLQueryTimeoutSec      int    `json:"sql_query_timeout_sec"`
+	SQLMaxRows              int    `json:"sql_max_rows"`
+}
+
+// RuntimeSettings is persisted in PostgreSQL settings table and editable live via the Settings UI.
 type RuntimeSettings struct {
 	Providers           []ProviderConfig `json:"providers"`
 	Routing             RoutingConfig    `json:"routing"`
@@ -127,6 +182,196 @@ type RuntimeSettings struct {
 	AutoProposeApps     bool             `json:"auto_propose_apps"`
 	DeveloperMode       bool             `json:"developer_mode"`
 	RequireMCPApproval  bool             `json:"require_mcp_approval"`
+	Harness             HarnessParams    `json:"harness"`
+	Topic               TopicParams      `json:"topic"`
+	Builder             BuilderParams    `json:"builder"`
+	Runtime             RuntimeParams    `json:"runtime"`
+}
+
+// DefaultHarnessParams returns balanced defaults for the Agent Harness loop.
+func DefaultHarnessParams() HarnessParams {
+	return HarnessParams{
+		MaxToolSteps:             8,
+		CompactionTriggerRatio:   0.75,
+		CompactionKeepRecentMsgs: 10,
+		HistoryFetchLimit:        80,
+		MemoryInjectLimit:        12,
+		ToolOutputOffloadBytes:   16384,
+		ChatMaxTokens:            4096,
+		MCPDeferredThreshold:     8,
+		HITLApprovalTimeoutSec:   120,
+		MaxInlineAttachments:     4,
+		MaxAttachmentMB:          10,
+	}
+}
+
+// DefaultTopicParams returns balanced defaults for Omni-Inbox routing and drift detection.
+func DefaultTopicParams() TopicParams {
+	return TopicParams{
+		CandidateTopicLimit:      10,
+		DriftDetectionEnabled:    true,
+		DriftMinMessages:         4,
+		DriftConfidenceThreshold: 0.78,
+		ClassifierTemperature:    0.1,
+	}
+}
+
+// DefaultBuilderParams returns balanced defaults for the Go App Builder and QA sensors.
+func DefaultBuilderParams(offline bool) BuilderParams {
+	return BuilderParams{
+		MaxBuildAttempts:    4,
+		BuilderMaxTokens:    12000,
+		CompileTimeoutSec:   45,
+		SmokeTestTimeoutSec: 5,
+		OfflineBuild:        offline,
+		ASTSecurityScan:     true,
+		ForbiddenImports: []string{
+			"os/exec",
+			"syscall",
+			"unsafe",
+			"plugin",
+			"net/rpc",
+			"runtime/cgo",
+			"debug/elf",
+			"debug/macho",
+		},
+		PreUpgradeDBSnapshot: true,
+	}
+}
+
+// DefaultRuntimeParams returns balanced defaults for subprocess guardrails and quotas.
+func DefaultRuntimeParams(cfg *Config) RuntimeParams {
+	idleMin := 10
+	memLimit := "128MiB"
+	if cfg != nil {
+		if m := int(cfg.AppIdleTimeout.Minutes()); m > 0 {
+			idleMin = m
+		}
+		if cfg.AppMemLimit != "" {
+			memLimit = cfg.AppMemLimit
+		}
+	}
+	return RuntimeParams{
+		AppIdleTimeoutMin:       idleMin,
+		AppMemLimit:             memLimit,
+		AppPGMaxConns:           4,
+		MaxBlobMB:               25,
+		CircuitBreakerThreshold: 3,
+		CircuitBreakerWindowSec: 60,
+		AIRPCRateLimitPerMin:    20,
+		NotifyRateLimitPerMin:   10,
+		CronJobTimeoutSec:       180,
+		SQLQueryTimeoutSec:      8,
+		SQLMaxRows:              250,
+	}
+}
+
+// Normalize fills in any zero-valued parameter fields with safe defaults (for backward compatibility with older stored JSON).
+func (s *RuntimeSettings) Normalize(cfg *Config) {
+	if s.ContextBudgetTokens <= 0 {
+		s.ContextBudgetTokens = 64000
+	}
+	dh := DefaultHarnessParams()
+	if s.Harness.MaxToolSteps <= 0 {
+		s.Harness.MaxToolSteps = dh.MaxToolSteps
+	}
+	if s.Harness.CompactionTriggerRatio <= 0 || s.Harness.CompactionTriggerRatio > 1 {
+		s.Harness.CompactionTriggerRatio = dh.CompactionTriggerRatio
+	}
+	if s.Harness.CompactionKeepRecentMsgs <= 0 {
+		s.Harness.CompactionKeepRecentMsgs = dh.CompactionKeepRecentMsgs
+	}
+	if s.Harness.HistoryFetchLimit <= 0 {
+		s.Harness.HistoryFetchLimit = dh.HistoryFetchLimit
+	}
+	if s.Harness.MemoryInjectLimit <= 0 {
+		s.Harness.MemoryInjectLimit = dh.MemoryInjectLimit
+	}
+	if s.Harness.ToolOutputOffloadBytes <= 0 {
+		s.Harness.ToolOutputOffloadBytes = dh.ToolOutputOffloadBytes
+	}
+	if s.Harness.ChatMaxTokens <= 0 {
+		s.Harness.ChatMaxTokens = dh.ChatMaxTokens
+	}
+	if s.Harness.MCPDeferredThreshold <= 0 {
+		s.Harness.MCPDeferredThreshold = dh.MCPDeferredThreshold
+	}
+	if s.Harness.HITLApprovalTimeoutSec <= 0 {
+		s.Harness.HITLApprovalTimeoutSec = dh.HITLApprovalTimeoutSec
+	}
+	if s.Harness.MaxInlineAttachments <= 0 {
+		s.Harness.MaxInlineAttachments = dh.MaxInlineAttachments
+	}
+	if s.Harness.MaxAttachmentMB <= 0 {
+		s.Harness.MaxAttachmentMB = dh.MaxAttachmentMB
+	}
+
+	dt := DefaultTopicParams()
+	if s.Topic.CandidateTopicLimit <= 0 {
+		s.Topic.CandidateTopicLimit = dt.CandidateTopicLimit
+	}
+	if s.Topic.DriftMinMessages <= 0 {
+		s.Topic.DriftMinMessages = dt.DriftMinMessages
+	}
+	if s.Topic.DriftConfidenceThreshold <= 0 || s.Topic.DriftConfidenceThreshold > 1 {
+		s.Topic.DriftConfidenceThreshold = dt.DriftConfidenceThreshold
+	}
+
+	offline := true
+	if cfg != nil {
+		offline = cfg.OfflineBuild
+	}
+	dbp := DefaultBuilderParams(offline)
+	if s.Builder.MaxBuildAttempts <= 0 {
+		s.Builder.MaxBuildAttempts = dbp.MaxBuildAttempts
+	}
+	if s.Builder.BuilderMaxTokens <= 0 {
+		s.Builder.BuilderMaxTokens = dbp.BuilderMaxTokens
+	}
+	if s.Builder.CompileTimeoutSec <= 0 {
+		s.Builder.CompileTimeoutSec = dbp.CompileTimeoutSec
+	}
+	if s.Builder.SmokeTestTimeoutSec <= 0 {
+		s.Builder.SmokeTestTimeoutSec = dbp.SmokeTestTimeoutSec
+	}
+	if s.Builder.ForbiddenImports == nil {
+		s.Builder.ForbiddenImports = dbp.ForbiddenImports
+	}
+
+	dr := DefaultRuntimeParams(cfg)
+	if s.Runtime.AppIdleTimeoutMin <= 0 {
+		s.Runtime.AppIdleTimeoutMin = dr.AppIdleTimeoutMin
+	}
+	if s.Runtime.AppMemLimit == "" {
+		s.Runtime.AppMemLimit = dr.AppMemLimit
+	}
+	if s.Runtime.AppPGMaxConns <= 0 {
+		s.Runtime.AppPGMaxConns = dr.AppPGMaxConns
+	}
+	if s.Runtime.MaxBlobMB <= 0 {
+		s.Runtime.MaxBlobMB = dr.MaxBlobMB
+	}
+	if s.Runtime.CircuitBreakerThreshold <= 0 {
+		s.Runtime.CircuitBreakerThreshold = dr.CircuitBreakerThreshold
+	}
+	if s.Runtime.CircuitBreakerWindowSec <= 0 {
+		s.Runtime.CircuitBreakerWindowSec = dr.CircuitBreakerWindowSec
+	}
+	if s.Runtime.AIRPCRateLimitPerMin <= 0 {
+		s.Runtime.AIRPCRateLimitPerMin = dr.AIRPCRateLimitPerMin
+	}
+	if s.Runtime.NotifyRateLimitPerMin <= 0 {
+		s.Runtime.NotifyRateLimitPerMin = dr.NotifyRateLimitPerMin
+	}
+	if s.Runtime.CronJobTimeoutSec <= 0 {
+		s.Runtime.CronJobTimeoutSec = dr.CronJobTimeoutSec
+	}
+	if s.Runtime.SQLQueryTimeoutSec <= 0 {
+		s.Runtime.SQLQueryTimeoutSec = dr.SQLQueryTimeoutSec
+	}
+	if s.Runtime.SQLMaxRows <= 0 {
+		s.Runtime.SQLMaxRows = dr.SQLMaxRows
+	}
 }
 
 // DefaultRuntimeSettings builds initial settings seeded from environment variables.
@@ -221,6 +466,10 @@ func DefaultRuntimeSettings(cfg *Config) RuntimeSettings {
 		AutoProposeApps:     true,
 		DeveloperMode:       false,
 		RequireMCPApproval:  true,
+		Harness:             DefaultHarnessParams(),
+		Topic:               DefaultTopicParams(),
+		Builder:             DefaultBuilderParams(cfg.OfflineBuild),
+		Runtime:             DefaultRuntimeParams(cfg),
 	}
 }
 

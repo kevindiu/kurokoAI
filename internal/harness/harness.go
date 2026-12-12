@@ -119,8 +119,12 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 		return err
 	}
 
+	settings := h.llmRouter.Settings()
+	hp := settings.Harness
+	tp := settings.Topic
+
 	// 2b. Optional Topic Drift Detection when chatting inside an existing established topic
-	if req.TopicID != nil && !routed.Created && t.MessageCount >= 4 {
+	if tp.DriftDetectionEnabled && req.TopicID != nil && !routed.Created && t.MessageCount >= tp.DriftMinMessages {
 		go func(topicCopy db.Topic, msgID uuid.UUID, msgText string) {
 			driftCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			defer cancel()
@@ -141,7 +145,11 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 	}
 
 	// 3. Load history & perform active context compaction if approaching budget
-	history, err := h.store.ListMessages(ctx, t.ID, 80)
+	histLimit := hp.HistoryFetchLimit
+	if histLimit <= 0 {
+		histLimit = 80
+	}
+	history, err := h.store.ListMessages(ctx, t.ID, histLimit)
 	if err != nil {
 		return err
 	}
@@ -176,15 +184,20 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 		llmMsgs = append(llmMsgs, lm)
 	}
 
-	// 5. Agent ReAct Execution Loop (max 8 tool rounds per user turn)
-	const maxSteps = 8
+	// 5. Agent ReAct Execution Loop (configurable max tool rounds per user turn)
+	maxSteps := hp.MaxToolSteps
+	if maxSteps <= 0 {
+		maxSteps = 8
+	}
 	for step := range maxSteps {
 		emit(AGUIEvent{Type: "status", Payload: map[string]string{"text": "Thinking..."}})
 
 		resp, err := h.llmRouter.Generate(ctx, llm.RoleChat, llm.Request{
-			System:   systemPrompt,
-			Messages: llmMsgs,
-			Tools:    tools,
+			System:      systemPrompt,
+			Messages:    llmMsgs,
+			Tools:       tools,
+			MaxTokens:   hp.ChatMaxTokens,
+			Temperature: hp.ChatTemperature,
 		}, func(ev llm.StreamEvent) {
 			if ev.TextDelta != "" {
 				emit(AGUIEvent{Type: "text_delta", Payload: map[string]string{"delta": ev.TextDelta}})
@@ -311,7 +324,12 @@ func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic, userMessag
 	}
 
 	// Inject recent Topic Memories (summaries, facts, user UI events)
-	if mems, err := h.store.ListMemories(ctx, t.ID, 12); err == nil && len(mems) > 0 {
+	settings := h.llmRouter.Settings()
+	memLimit := settings.Harness.MemoryInjectLimit
+	if memLimit <= 0 {
+		memLimit = 12
+	}
+	if mems, err := h.store.ListMemories(ctx, t.ID, memLimit); err == nil && len(mems) > 0 {
 		sb.WriteString("\n## Topic Memory\n")
 		for _, m := range mems {
 			sb.WriteString(fmt.Sprintf("- [%s] %s\n", m.Kind, m.Content))
@@ -366,6 +384,11 @@ func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic, userMessag
 	sb.WriteString("- When a Web App already exists for this topic:\n")
 	sb.WriteString("  - To inspect or summarize its data -> use `query_topic_db` or `inspect_topic_app`.\n")
 	sb.WriteString("  - To add/modify features or fix a UI bug -> call `build_topic_app` with clear change instructions (existing PostgreSQL data is preserved!).\n")
+	if custom := strings.TrimSpace(settings.Harness.CustomSystemPrompt); custom != "" {
+		sb.WriteString("\n## Custom User Harness Instructions\n")
+		sb.WriteString(custom)
+		sb.WriteString("\n")
+	}
 	return sb.String()
 }
 
@@ -484,9 +507,13 @@ func (h *Harness) buildToolDefs(t *db.Topic, loadedMCPTools map[string]llm.ToolD
 		)
 	}
 
-	// Deferred MCP Tool Loading: expose directly when <= 8 tools; otherwise expose search_mcp_tools + dynamically activated tools
+	// Deferred MCP Tool Loading: expose directly when <= threshold; otherwise expose search_mcp_tools + dynamically activated tools
+	mcpThresh := h.llmRouter.Settings().Harness.MCPDeferredThreshold
+	if mcpThresh <= 0 {
+		mcpThresh = 8
+	}
 	if h.mcp != nil && h.mcp.ToolCount() > 0 {
-		if h.mcp.ToolCount() <= 8 {
+		if h.mcp.ToolCount() <= mcpThresh {
 			tools = append(tools, h.mcp.ToolDefs()...)
 		} else {
 			tools = append(tools, llm.ToolDef{
@@ -740,7 +767,11 @@ func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall,
 						"reason":      "External MCP tool requires your approval before running.",
 					},
 				})
-				approved, err := h.approvals.Wait(ctx, approvalID, 2*time.Minute)
+				timeoutSec := h.llmRouter.Settings().Harness.HITLApprovalTimeoutSec
+				if timeoutSec <= 0 {
+					timeoutSec = 120
+				}
+				approved, err := h.approvals.Wait(ctx, approvalID, time.Duration(timeoutSec)*time.Second)
 				if err != nil {
 					return "", fmt.Errorf("approval aborted: %w", err)
 				}
@@ -764,9 +795,18 @@ func (h *Harness) loadMultimodalAttachments(ctx context.Context, topicID uuid.UU
 		wantIDs[id] = true
 	}
 	cutoff := time.Now().Add(-5 * time.Minute)
+	hp := h.llmRouter.Settings().Harness
+	maxAtt := hp.MaxInlineAttachments
+	if maxAtt <= 0 {
+		maxAtt = 4
+	}
+	maxMB := int64(hp.MaxAttachmentMB)
+	if maxMB <= 0 {
+		maxMB = 10
+	}
 	var out []llm.Attachment
 	for _, f := range files {
-		if len(out) >= 4 {
+		if len(out) >= maxAtt {
 			break
 		}
 		if !(strings.HasPrefix(f.MimeType, "image/") || f.MimeType == "application/pdf") {
@@ -780,7 +820,7 @@ func (h *Harness) loadMultimodalAttachments(ctx context.Context, topicID uuid.UU
 		} else if f.CreatedAt.Before(cutoff) {
 			continue
 		}
-		if f.SizeBytes > 10<<20 { // cap inline vision payload at 10MB
+		if f.SizeBytes > maxMB<<20 {
 			continue
 		}
 		data, err := os.ReadFile(f.DiskPath)
@@ -796,22 +836,31 @@ func (h *Harness) loadMultimodalAttachments(ctx context.Context, topicID uuid.UU
 	return out
 }
 
-// maybeCompactHistory triggers Active Context Compaction when estimated tokens exceed 75% of budget.
+// maybeCompactHistory triggers Active Context Compaction when estimated tokens exceed the configured trigger ratio.
 func (h *Harness) maybeCompactHistory(ctx context.Context, t *db.Topic, msgs []db.Message, emit func(AGUIEvent)) []db.Message {
-	budget := h.llmRouter.Settings().ContextBudgetTokens
+	settings := h.llmRouter.Settings()
+	budget := settings.ContextBudgetTokens
 	if budget <= 0 {
 		budget = 64000
+	}
+	ratio := settings.Harness.CompactionTriggerRatio
+	if ratio <= 0 || ratio > 1 {
+		ratio = 0.75
+	}
+	keepRecent := settings.Harness.CompactionKeepRecentMsgs
+	if keepRecent <= 0 {
+		keepRecent = 10
 	}
 	estTokens := 0
 	for _, m := range msgs {
 		estTokens += len(m.Content)/4 + 16
 	}
-	if estTokens < int(float64(budget)*0.75) || len(msgs) <= 12 {
+	if estTokens < int(float64(budget)*ratio) || len(msgs) <= keepRecent+2 {
 		return msgs
 	}
 
 	emit(AGUIEvent{Type: "status", Payload: map[string]string{"text": "Compacting long conversation memory..."}})
-	split := len(msgs) - 10
+	split := len(msgs) - keepRecent
 	older := msgs[:split]
 	recent := msgs[split:]
 
@@ -838,7 +887,10 @@ func (h *Harness) maybeCompactHistory(ctx context.Context, t *db.Topic, msgs []d
 }
 
 func (h *Harness) offloadIfLarge(topicID uuid.UUID, toolName, content string) string {
-	const maxInline = 16 * 1024
+	maxInline := h.llmRouter.Settings().Harness.ToolOutputOffloadBytes
+	if maxInline <= 0 {
+		maxInline = 16 * 1024
+	}
 	if len(content) <= maxInline {
 		return content
 	}

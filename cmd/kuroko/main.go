@@ -73,6 +73,7 @@ func main() {
 	notifier := notify.NewDispatcher(cfg, store)
 
 	procMgr := appruntime.NewManager(cfg, store)
+	procMgr.UpdateParams(runtimeSettings.Runtime)
 	procMgr.SetCircuitTrippedHook(func(slug string, crashCount int) {
 		bgCtx := context.Background()
 		var tid *uuid.UUID
@@ -96,6 +97,7 @@ func main() {
 	agentHarness := harness.New(cfg, store, llmRouter, topicRouter, appBuilder, procMgr, mcpMgr, notifier)
 
 	sched := scheduler.New(store, agentHarness, procMgr, notifier)
+	sched.SetJobTimeout(runtimeSettings.Runtime.CronJobTimeoutSec)
 	agentHarness.SetJobsChangedHook(func(c context.Context) {
 		_ = sched.Reload(c)
 	})

@@ -8,13 +8,21 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/google/uuid"
 )
 
-const maxBlobBytes = 25 << 20 // 25 MiB per blob
+func maxBlobBytesLimit() int {
+	if v := os.Getenv("APP_MAX_BLOB_MB"); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 && n <= 250 {
+			return n << 20
+		}
+	}
+	return 25 << 20 // 25 MiB default
+}
 
 // BlobMeta describes an object stored in a Topic App's isolated Blob Storage.
 type BlobMeta struct {
@@ -58,8 +66,9 @@ func (a *App) PutBlob(filename, mimeType string, data []byte) (*BlobMeta, error)
 	if a.blobDir == "" {
 		return nil, fmt.Errorf("blob storage not configured (APP_BLOB_DIR unset)")
 	}
-	if len(data) > maxBlobBytes {
-		return nil, fmt.Errorf("blob exceeds maximum size of %d bytes", maxBlobBytes)
+	limit := maxBlobBytesLimit()
+	if len(data) > limit {
+		return nil, fmt.Errorf("blob exceeds maximum size of %d bytes", limit)
 	}
 	if err := os.MkdirAll(a.blobDir, 0o755); err != nil {
 		return nil, err

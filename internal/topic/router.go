@@ -73,7 +73,12 @@ func (r *Router) Route(ctx context.Context, userMessage string, explicitTopicID 
 		queryVec = vecs[0]
 	}
 
-	candidates, err := r.store.SearchSimilarTopics(ctx, queryVec, 10)
+	tp := r.llmRouter.Settings().Topic
+	candLimit := tp.CandidateTopicLimit
+	if candLimit <= 0 {
+		candLimit = 10
+	}
+	candidates, err := r.store.SearchSimilarTopics(ctx, queryVec, candLimit)
 	if err != nil {
 		return nil, fmt.Errorf("search candidate topics: %w", err)
 	}
@@ -170,7 +175,7 @@ func (r *Router) classifyWithLLM(ctx context.Context, userMessage string, candid
 	prompt.WriteString("New User Message:\n")
 	prompt.WriteString(userMessage)
 
-	temp := 0.1
+	temp := r.llmRouter.Settings().Topic.ClassifierTemperature
 	resp, err := r.llmRouter.Generate(ctx, llm.RoleFast, llm.Request{
 		System:      sb.String(),
 		Messages:    []llm.Message{{Role: "user", Content: prompt.String()}},
@@ -228,7 +233,7 @@ func (r *Router) DetectDrift(ctx context.Context, current *db.Topic, userMessage
 			"Set drifted=true ONLY if the user clearly switched to a completely unrelated life/work topic (NOT follow-up questions, tweaks, or app changes).",
 		current.Title, current.Summary, current.AppStatus == "ready", userMessage,
 	)
-	temp := 0.1
+	temp := r.llmRouter.Settings().Topic.ClassifierTemperature
 	resp, err := r.llmRouter.Generate(ctx, llm.RoleFast, llm.Request{
 		System:      "You detect topic drift accurately and conservatively. Return strict JSON only.",
 		Messages:    []llm.Message{{Role: "user", Content: prompt}},
@@ -243,7 +248,15 @@ func (r *Router) DetectDrift(ctx context.Context, current *db.Topic, userMessage
 	if err := json.Unmarshal([]byte(extractJSON(resp.Text)), &sug); err != nil {
 		return nil, err
 	}
-	if !sug.Drifted || sug.Confidence < 0.78 {
+	tp := r.llmRouter.Settings().Topic
+	if !tp.DriftDetectionEnabled {
+		return nil, nil
+	}
+	thresh := tp.DriftConfidenceThreshold
+	if thresh <= 0 {
+		thresh = 0.78
+	}
+	if !sug.Drifted || sug.Confidence < thresh {
 		return nil, nil
 	}
 	sug.SuggestedSlug = db.SanitizeSlug(sug.SuggestedSlug)

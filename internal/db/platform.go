@@ -386,16 +386,27 @@ func (s *Store) GetUsageSummary(ctx context.Context, topicID *uuid.UUID, days in
 
 // --- SQL Playground & Data Export (CSV / JSON) ---
 
-// ExecuteTopicDBSQL runs a query against a topic's isolated PostgreSQL DB (read-only unless allowWrite is explicitly true).
+// ExecuteTopicDBSQL runs a query against a topic's isolated PostgreSQL DB using default limits.
 func (s *Store) ExecuteTopicDBSQL(ctx context.Context, dbName, sqlQuery string, allowWrite bool) ([]string, [][]any, int64, error) {
+	return s.ExecuteTopicDBSQLWithLimits(ctx, dbName, sqlQuery, allowWrite, 8, 250)
+}
+
+// ExecuteTopicDBSQLWithLimits runs a query against a topic's isolated PostgreSQL DB with configurable timeout and row cap.
+func (s *Store) ExecuteTopicDBSQLWithLimits(ctx context.Context, dbName, sqlQuery string, allowWrite bool, timeoutSec, maxRows int) ([]string, [][]any, int64, error) {
 	if dbName == "" {
 		return nil, nil, 0, fmt.Errorf("topic has no provisioned database")
+	}
+	if timeoutSec <= 0 {
+		timeoutSec = 8
+	}
+	if maxRows <= 0 {
+		maxRows = 250
 	}
 	dsn, err := replaceDBName(s.adminDSN, dbName)
 	if err != nil {
 		return nil, nil, 0, err
 	}
-	connCtx, cancel := context.WithTimeout(ctx, 8*time.Second)
+	connCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
 	defer cancel()
 
 	conn, err := pgx.Connect(connCtx, dsn)
@@ -425,7 +436,7 @@ func (s *Store) ExecuteTopicDBSQL(ctx context.Context, dbName, sqlQuery string, 
 	}
 	var data [][]any
 	for rows.Next() {
-		if len(data) >= 250 {
+		if len(data) >= maxRows {
 			break
 		}
 		vals, err := rows.Values()

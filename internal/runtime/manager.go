@@ -60,6 +60,7 @@ type Manager struct {
 	cfg              *config.Config
 	store            *db.Store
 	mu               sync.Mutex
+	params           config.RuntimeParams
 	procs            map[string]*managedProc
 	coldStarts       map[string]int64
 	crashes          map[string][]time.Time
@@ -75,6 +76,7 @@ func NewManager(cfg *config.Config, store *db.Store) *Manager {
 	m := &Manager{
 		cfg:         cfg,
 		store:       store,
+		params:      config.DefaultRuntimeParams(cfg),
 		procs:       make(map[string]*managedProc),
 		coldStarts:  make(map[string]int64),
 		crashes:     make(map[string][]time.Time),
@@ -85,6 +87,23 @@ func NewManager(cfg *config.Config, store *db.Store) *Manager {
 	}
 	go m.idleReaper()
 	return m
+}
+
+// UpdateParams hot-reloads runtime tuning parameters (idle timeout, GOMEMLIMIT, circuit breaker, etc.) without restart.
+func (m *Manager) UpdateParams(p config.RuntimeParams) {
+	m.mu.Lock()
+	m.params = p
+	m.mu.Unlock()
+}
+
+func (m *Manager) currentParams() config.RuntimeParams {
+	m.mu.Lock()
+	p := m.params
+	m.mu.Unlock()
+	if p.AppMemLimit == "" {
+		p = config.DefaultRuntimeParams(m.cfg)
+	}
+	return p
 }
 
 // SetCircuitTrippedHook registers a callback fired whenever a topic app trips the crash-loop circuit breaker.
@@ -102,10 +121,19 @@ func (m *Manager) ResetCircuit(slug string) {
 	m.mu.Unlock()
 }
 
-// recordUnexpectedExit updates the 60s sliding crash window and trips the circuit breaker at >= 3 crashes.
+// recordUnexpectedExit updates the configurable sliding crash window and trips the circuit breaker at threshold.
 func (m *Manager) recordUnexpectedExit(slug string) (tripped bool, count int) {
+	rp := m.currentParams()
+	winSec := rp.CircuitBreakerWindowSec
+	if winSec <= 0 {
+		winSec = 60
+	}
+	thresh := rp.CircuitBreakerThreshold
+	if thresh <= 0 {
+		thresh = 3
+	}
 	now := time.Now()
-	cutoff := now.Add(-60 * time.Second)
+	cutoff := now.Add(-time.Duration(winSec) * time.Second)
 	m.mu.Lock()
 	if m.stopping[slug] {
 		m.mu.Unlock()
@@ -121,7 +149,7 @@ func (m *Manager) recordUnexpectedExit(slug string) (tripped bool, count int) {
 	m.crashes[slug] = recent
 	count = len(recent)
 	var hook func(string, int)
-	if count >= 3 && !m.circuitOpen[slug] {
+	if count >= thresh && !m.circuitOpen[slug] {
 		m.circuitOpen[slug] = true
 		tripped = true
 		hook = m.onCircuitTripped
@@ -129,7 +157,7 @@ func (m *Manager) recordUnexpectedExit(slug string) (tripped bool, count int) {
 	m.mu.Unlock()
 
 	if tripped {
-		slog.Error("topic app crash-loop circuit breaker tripped", "slug", slug, "crashes_60s", count)
+		slog.Error("topic app crash-loop circuit breaker tripped", "slug", slug, "crashes", count, "window_sec", winSec)
 		if hook != nil {
 			go hook(slug, count)
 		}
@@ -366,7 +394,8 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 	cmd.Dir = filepath.Dir(binPath)
 	// STRICT SECRET ISOLATION + HARD MEMORY GUARDRAIL (GOMEMLIMIT):
 	// Child apps NEVER inherit host LLM keys or master DB credentials.
-	memLimit := m.cfg.AppMemLimit
+	rp := m.currentParams()
+	memLimit := rp.AppMemLimit
 	if memLimit == "" {
 		memLimit = "128MiB"
 	}
@@ -376,6 +405,8 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.TempDir(),
 		"GOMEMLIMIT=" + memLimit,
+		"APP_PG_MAX_CONNS=" + strconv.Itoa(rp.AppPGMaxConns),
+		"APP_MAX_BLOB_MB=" + strconv.Itoa(rp.MaxBlobMB),
 		"APP_SOCKET=" + sockPath,
 		"APP_BASE_PATH=/apps/" + topic.Slug,
 		"APP_DATABASE_URL=" + creds.DSN,
@@ -659,7 +690,11 @@ func (m *Manager) idleReaper() {
 		case <-m.stopCh:
 			return
 		case <-ticker.C:
-			cutoff := time.Now().Add(-m.cfg.AppIdleTimeout)
+			idleDur := time.Duration(m.currentParams().AppIdleTimeoutMin) * time.Minute
+			if idleDur <= 0 {
+				idleDur = 10 * time.Minute
+			}
+			cutoff := time.Now().Add(-idleDur)
 			m.mu.Lock()
 			var idle []string
 			for slug, p := range m.procs {

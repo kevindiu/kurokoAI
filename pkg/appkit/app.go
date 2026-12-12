@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -72,8 +73,14 @@ func New(cfg Config) (*App, error) {
 		if err != nil {
 			return nil, fmt.Errorf("parse APP_DATABASE_URL: %w", err)
 		}
-		// Keep pools lightweight so many topic apps share Postgres effortlessly
-		poolCfg.MaxConns = 4
+		// Keep pools lightweight (configurable via APP_PG_MAX_CONNS, default 4)
+		maxConns := int32(4)
+		if v := os.Getenv("APP_PG_MAX_CONNS"); v != "" {
+			if n, parseErr := strconv.Atoi(v); parseErr == nil && n > 0 && n <= 32 {
+				maxConns = int32(n)
+			}
+		}
+		poolCfg.MaxConns = maxConns
 		poolCfg.MinConns = 0
 		poolCfg.MaxConnIdleTime = 2 * time.Minute
 

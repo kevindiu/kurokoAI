@@ -689,7 +689,8 @@ func (s *Server) handleTopicDBQuery(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "sql query required"})
 		return
 	}
-	cols, rows, affected, err := s.store.ExecuteTopicDBSQL(r.Context(), t.AppDBName, body.SQL, body.AllowWrite)
+	rp := s.llmRouter.Settings().Runtime
+	cols, rows, affected, err := s.store.ExecuteTopicDBSQLWithLimits(r.Context(), t.AppDBName, body.SQL, body.AllowWrite, rp.SQLQueryTimeoutSec, rp.SQLMaxRows)
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": err.Error()})
 		return

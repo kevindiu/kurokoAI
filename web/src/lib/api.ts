@@ -96,6 +96,57 @@ export interface RoutingConfig {
   embedding_model: string;
 }
 
+export interface HarnessParams {
+  max_tool_steps: number;
+  compaction_trigger_ratio: number;
+  compaction_keep_recent_msgs: number;
+  history_fetch_limit: number;
+  memory_inject_limit: number;
+  tool_output_offload_bytes: number;
+  chat_temperature?: number | null;
+  chat_max_tokens: number;
+  custom_system_prompt: string;
+  mcp_deferred_threshold: number;
+  hitl_approval_timeout_sec: number;
+  max_inline_attachments: number;
+  max_attachment_mb: number;
+}
+
+export interface TopicParams {
+  candidate_topic_limit: number;
+  drift_detection_enabled: boolean;
+  drift_min_messages: number;
+  drift_confidence_threshold: number;
+  classifier_temperature: number;
+}
+
+export interface BuilderParams {
+  max_build_attempts: number;
+  builder_max_tokens: number;
+  builder_temperature?: number | null;
+  compile_timeout_sec: number;
+  smoke_test_timeout_sec: number;
+  offline_build: boolean;
+  ast_security_scan: boolean;
+  forbidden_imports: string[];
+  pre_upgrade_db_snapshot: boolean;
+  custom_builder_instructions: string;
+}
+
+export interface RuntimeParams {
+  app_idle_timeout_min: number;
+  app_mem_limit: string;
+  app_pg_max_conns: number;
+  max_blob_mb: number;
+  circuit_breaker_threshold: number;
+  circuit_breaker_window_sec: number;
+  ai_rpc_rate_limit_per_min: number;
+  notify_rate_limit_per_min: number;
+  cron_job_timeout_sec: number;
+  sql_query_timeout_sec: number;
+  sql_max_rows: number;
+}
+
 export interface RuntimeSettings {
   providers: ProviderConfig[];
   routing: RoutingConfig;
@@ -103,6 +154,10 @@ export interface RuntimeSettings {
   auto_propose_apps: boolean;
   developer_mode: boolean;
   require_mcp_approval: boolean;
+  harness: HarnessParams;
+  topic: TopicParams;
+  builder: BuilderParams;
+  runtime: RuntimeParams;
 }
 
 export interface ApprovalRequest {
@@ -411,6 +466,10 @@ export const api = {
     reqJSON<{ settings: RuntimeSettings }>("/api/settings", {
       method: "PUT",
       body: JSON.stringify(settings),
+    }),
+  resetSettingsDefaults: () =>
+    reqJSON<{ settings: RuntimeSettings }>("/api/settings/reset-defaults", {
+      method: "POST",
     }),
   testProvider: (provider: ProviderConfig, model?: string) =>
     reqJSON<{ ok: boolean; error?: string }>("/api/settings/test-provider", {

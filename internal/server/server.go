@@ -62,6 +62,15 @@ func New(
 	sched *scheduler.Scheduler,
 	notifier *notify.Dispatcher,
 ) *Server {
+	rp := llmRouter.Settings().Runtime
+	aiLimit := rp.AIRPCRateLimitPerMin
+	if aiLimit <= 0 {
+		aiLimit = 20
+	}
+	notifyLimit := rp.NotifyRateLimitPerMin
+	if notifyLimit <= 0 {
+		notifyLimit = 10
+	}
 	key := sha256.Sum256([]byte("kuroko-session:" + cfg.Password + ":" + cfg.DatabaseURL))
 	s := &Server{
 		cfg:           cfg,
@@ -73,8 +82,8 @@ func New(
 		mcp:           mcpMgr,
 		scheduler:     sched,
 		notifier:      notifier,
-		aiLimiter:     NewSlidingRateLimiter(20, time.Minute),
-		notifyLimiter: NewSlidingRateLimiter(10, time.Minute),
+		aiLimiter:     NewSlidingRateLimiter(aiLimit, time.Minute),
+		notifyLimiter: NewSlidingRateLimiter(notifyLimit, time.Minute),
 		mux:           http.NewServeMux(),
 		sessionKey:    key[:],
 	}
@@ -120,6 +129,7 @@ func (s *Server) registerRoutes() {
 
 	s.mux.Handle("GET /api/settings", s.requireAuth(http.HandlerFunc(s.handleGetSettings)))
 	s.mux.Handle("PUT /api/settings", s.requireAuth(http.HandlerFunc(s.handlePutSettings)))
+	s.mux.Handle("POST /api/settings/reset-defaults", s.requireAuth(http.HandlerFunc(s.handleResetSettingsDefaults)))
 	s.mux.Handle("POST /api/settings/test-provider", s.requireAuth(http.HandlerFunc(s.handleTestProvider)))
 
 	s.mux.Handle("GET /api/mcp", s.requireAuth(http.HandlerFunc(s.handleListMCP)))
@@ -654,13 +664,43 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	incoming.Normalize(s.cfg)
 	if err := s.store.SaveRuntimeSettings(r.Context(), incoming); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
-	s.llmRouter.UpdateSettings(incoming)
-	s.audit(r, nil, "owner", "settings.updated", "runtime", "updated provider/routing settings")
+	s.applyRuntimeSettings(incoming)
+	s.audit(r, nil, "owner", "settings.updated", "runtime", "updated provider, routing, or tuning parameters")
 	writeJSON(w, http.StatusOK, map[string]any{"settings": incoming.Masked()})
+}
+
+func (s *Server) handleResetSettingsDefaults(w http.ResponseWriter, r *http.Request) {
+	cur := s.llmRouter.Settings()
+	cur.ContextBudgetTokens = 64000
+	cur.AutoProposeApps = true
+	cur.RequireMCPApproval = true
+	cur.Harness = config.DefaultHarnessParams()
+	cur.Topic = config.DefaultTopicParams()
+	cur.Builder = config.DefaultBuilderParams(s.cfg.OfflineBuild)
+	cur.Runtime = config.DefaultRuntimeParams(s.cfg)
+
+	if err := s.store.SaveRuntimeSettings(r.Context(), cur); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.applyRuntimeSettings(cur)
+	s.audit(r, nil, "owner", "settings.reset_defaults", "runtime", "restored all harness parameters to defaults")
+	writeJSON(w, http.StatusOK, map[string]any{"settings": cur.Masked()})
+}
+
+func (s *Server) applyRuntimeSettings(settings config.RuntimeSettings) {
+	s.llmRouter.UpdateSettings(settings)
+	s.runtime.UpdateParams(settings.Runtime)
+	s.aiLimiter.SetLimit(settings.Runtime.AIRPCRateLimitPerMin)
+	s.notifyLimiter.SetLimit(settings.Runtime.NotifyRateLimitPerMin)
+	if s.scheduler != nil {
+		s.scheduler.SetJobTimeout(settings.Runtime.CronJobTimeoutSec)
+	}
 }
 
 func (s *Server) handleTestProvider(w http.ResponseWriter, r *http.Request) {

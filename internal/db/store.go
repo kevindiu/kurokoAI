@@ -330,9 +330,7 @@ func (s *Store) LoadRuntimeSettings(ctx context.Context, bootstrap *config.Confi
 	if len(stored.Providers) == 0 {
 		stored.Providers = defaults.Providers
 	}
-	if stored.ContextBudgetTokens <= 0 {
-		stored.ContextBudgetTokens = defaults.ContextBudgetTokens
-	}
+	stored.Normalize(bootstrap)
 	return stored, nil
 }
 

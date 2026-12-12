@@ -9,6 +9,7 @@ import {
   type UsageSummary,
 } from "@/lib/api";
 import { Badge, Button, Input, Modal } from "@/components/ui/primitives";
+import { TuningPanel } from "@/components/TuningPanel";
 import { Bell, Check, Loader2, Plus, ShieldCheck, Trash2, Plug } from "lucide-react";
 
 export function SettingsModal({
@@ -21,7 +22,7 @@ export function SettingsModal({
   onSaved?: (s: RuntimeSettings) => void;
 }) {
   const [tab, setTab] = useState<
-    "providers" | "routing" | "mcp" | "notifications" | "usage" | "audit"
+    "providers" | "routing" | "tuning" | "mcp" | "notifications" | "usage" | "audit"
   >("providers");
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
   const [usage, setUsage] = useState<UsageSummary | null>(null);
@@ -187,12 +188,13 @@ export function SettingsModal({
       <div className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-3 mb-5">
         {(
           [
-            ["providers", "AI Providers"],
-            ["routing", "Model Routing"],
+            ["providers", "Providers"],
+            ["routing", "Routing"],
+            ["tuning", "Tuning"],
             ["mcp", `MCP (${mcpTools.length})`],
             ["notifications", `Alerts (${channels.length})`],
-            ["usage", "Usage & Cost"],
-            ["audit", "Audit Log"],
+            ["usage", "Usage"],
+            ["audit", "Audit"],
           ] as const
         ).map(([k, label]) => (
           <button
@@ -396,6 +398,22 @@ export function SettingsModal({
             </div>
           </div>
         </div>
+      )}
+
+      {tab === "tuning" && (
+        <TuningPanel
+          settings={settings}
+          onChange={setSettings}
+          onResetDefaults={async () => {
+            if (!confirm("Reset all Harness, Topic, Builder, and Runtime parameters to defaults? (API keys are preserved.)")) {
+              return;
+            }
+            const res = await api.resetSettingsDefaults();
+            setSettings(res.settings);
+            setSaveMsg("Defaults restored!");
+            setTimeout(() => setSaveMsg(""), 2500);
+          }}
+        />
       )}
 
       {tab === "mcp" && (
@@ -772,7 +790,7 @@ export function SettingsModal({
         </div>
       )}
 
-      {(tab === "providers" || tab === "routing") && (
+      {(tab === "providers" || tab === "routing" || tab === "tuning") && (
         <div className="mt-6 flex items-center justify-end gap-3 border-t border-slate-200 pt-4">
           {saveMsg && (
             <span className="text-sm text-emerald-600 flex items-center gap-1">

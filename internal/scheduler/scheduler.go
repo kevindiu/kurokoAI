@@ -25,24 +25,36 @@ type Scheduler struct {
 	notifier *notify.Dispatcher
 	parser   cron.Parser
 
-	mu      sync.Mutex
-	cron    *cron.Cron
-	entries map[uuid.UUID]cron.EntryID
-	running map[uuid.UUID]bool
+	mu         sync.Mutex
+	cron       *cron.Cron
+	entries    map[uuid.UUID]cron.EntryID
+	running    map[uuid.UUID]bool
+	jobTimeout time.Duration
 }
 
 func New(store *db.Store, h *harness.Harness, rt *appruntime.Manager, notifier *notify.Dispatcher) *Scheduler {
 	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 	return &Scheduler{
-		store:    store,
-		harness:  h,
-		runtime:  rt,
-		notifier: notifier,
-		parser:   parser,
-		cron:     cron.New(cron.WithParser(parser)),
-		entries:  make(map[uuid.UUID]cron.EntryID),
-		running:  make(map[uuid.UUID]bool),
+		store:      store,
+		harness:    h,
+		runtime:    rt,
+		notifier:   notifier,
+		parser:     parser,
+		cron:       cron.New(cron.WithParser(parser)),
+		entries:    make(map[uuid.UUID]cron.EntryID),
+		running:    make(map[uuid.UUID]bool),
+		jobTimeout: 3 * time.Minute,
 	}
+}
+
+// SetJobTimeout hot-reloads the per-run timeout for scheduled Cron Jobs.
+func (s *Scheduler) SetJobTimeout(seconds int) {
+	if seconds <= 0 {
+		return
+	}
+	s.mu.Lock()
+	s.jobTimeout = time.Duration(seconds) * time.Second
+	s.mu.Unlock()
 }
 
 // ValidateExpr verifies a standard 5-field cron expression or descriptor (@hourly, @daily, @every 30m)
@@ -138,7 +150,13 @@ func (s *Scheduler) ExecuteJob(ctx context.Context, jobID uuid.UUID) (*db.TopicJ
 	}
 
 	start := time.Now()
-	runCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	s.mu.Lock()
+	jt := s.jobTimeout
+	s.mu.Unlock()
+	if jt <= 0 {
+		jt = 3 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, jt)
 	defer cancel()
 
 	var output string
