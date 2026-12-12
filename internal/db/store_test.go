@@ -52,4 +52,32 @@ func TestEncryptDecryptSecret(t *testing.T) {
 	if err != nil || legacy != "sk-plain-legacy" {
 		t.Fatalf("expected legacy plaintext passthrough, got %q err=%v", legacy, err)
 	}
+	// Tampered ciphertext must fail authentication
+	if _, err := decryptSecret(key, enc+"AAAA"); err == nil {
+		t.Fatal("expected tampered ciphertext to fail decryption")
+	}
+	// Wrong key must fail decryption
+	wrongKey := make([]byte, 32)
+	if _, err := decryptSecret(wrongKey, enc); err == nil {
+		t.Fatal("expected decryption with wrong key to fail")
+	}
+	// Empty value stays empty
+	if got, err := encryptSecret(key, ""); err != nil || got != "" {
+		t.Fatalf("expected empty string unchanged, got %q err=%v", got, err)
+	}
+}
+
+func TestReplaceAndExtractDBName(t *testing.T) {
+	dsn := "postgres://kuroko:pass@db.internal:5432/kuroko_main?sslmode=require"
+	if got := extractDBName(dsn); got != "kuroko_main" {
+		t.Fatalf("extractDBName = %q, want kuroko_main", got)
+	}
+	replaced, err := replaceDBName(dsn, "kuroko_app_abc123")
+	if err != nil {
+		t.Fatalf("replaceDBName: %v", err)
+	}
+	want := "postgres://kuroko:pass@db.internal:5432/kuroko_app_abc123?sslmode=require"
+	if replaced != want {
+		t.Fatalf("replaceDBName = %q, want %q", replaced, want)
+	}
 }

@@ -239,10 +239,13 @@ func (m *Manager) Status(slug string) ProcessStats {
 	starts := m.coldStarts[slug]
 	open := m.circuitOpen[slug]
 	crashCnt := len(m.crashes[slug])
+	paramMem := m.params.AppMemLimit
 	m.mu.Unlock()
 
 	memLimit := "128MiB"
-	if m.cfg != nil && m.cfg.AppMemLimit != "" {
+	if paramMem != "" {
+		memLimit = paramMem
+	} else if m.cfg != nil && m.cfg.AppMemLimit != "" {
 		memLimit = m.cfg.AppMemLimit
 	}
 

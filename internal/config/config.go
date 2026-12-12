@@ -274,6 +274,8 @@ func (s *RuntimeSettings) Normalize(cfg *Config) {
 	dh := DefaultHarnessParams()
 	if s.Harness.MaxToolSteps <= 0 {
 		s.Harness.MaxToolSteps = dh.MaxToolSteps
+	} else if s.Harness.MaxToolSteps > 32 {
+		s.Harness.MaxToolSteps = 32
 	}
 	if s.Harness.CompactionTriggerRatio <= 0 || s.Harness.CompactionTriggerRatio > 1 {
 		s.Harness.CompactionTriggerRatio = dh.CompactionTriggerRatio
@@ -324,6 +326,8 @@ func (s *RuntimeSettings) Normalize(cfg *Config) {
 	dbp := DefaultBuilderParams(offline)
 	if s.Builder.MaxBuildAttempts <= 0 {
 		s.Builder.MaxBuildAttempts = dbp.MaxBuildAttempts
+	} else if s.Builder.MaxBuildAttempts > 10 {
+		s.Builder.MaxBuildAttempts = 10
 	}
 	if s.Builder.BuilderMaxTokens <= 0 {
 		s.Builder.BuilderMaxTokens = dbp.BuilderMaxTokens
@@ -347,6 +351,8 @@ func (s *RuntimeSettings) Normalize(cfg *Config) {
 	}
 	if s.Runtime.AppPGMaxConns <= 0 {
 		s.Runtime.AppPGMaxConns = dr.AppPGMaxConns
+	} else if s.Runtime.AppPGMaxConns > 32 {
+		s.Runtime.AppPGMaxConns = 32
 	}
 	if s.Runtime.MaxBlobMB <= 0 {
 		s.Runtime.MaxBlobMB = dr.MaxBlobMB
@@ -371,6 +377,8 @@ func (s *RuntimeSettings) Normalize(cfg *Config) {
 	}
 	if s.Runtime.SQLMaxRows <= 0 {
 		s.Runtime.SQLMaxRows = dr.SQLMaxRows
+	} else if s.Runtime.SQLMaxRows > 2000 {
+		s.Runtime.SQLMaxRows = 2000
 	}
 }
 

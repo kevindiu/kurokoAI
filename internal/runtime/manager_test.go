@@ -149,3 +149,46 @@ func TestValidateAppToken_ProdAndPreview(t *testing.T) {
 		t.Fatal("expected empty slug or empty token to be rejected")
 	}
 }
+
+func TestManagerHelpers_UpdateParamsHasPreviewAndOrigin(t *testing.T) {
+	tmp := t.TempDir()
+	mgr := &Manager{
+		cfg: &config.Config{DataDir: tmp, AppMemLimit: "128MiB"},
+	}
+
+	// UpdateParams propagates to Status().MemLimit
+	mgr.UpdateParams(config.RuntimeParams{
+		AppMemLimit:             "256MiB",
+		CircuitBreakerThreshold: 5,
+		CircuitBreakerWindowSec: 120,
+	})
+	if st := mgr.Status("demo"); st.MemLimit != "256MiB" || st.Running {
+		t.Fatalf("unexpected status after UpdateParams: %+v", st)
+	}
+
+	// HasPreview reflects presence of preview/app.bin
+	if mgr.HasPreview("demo") {
+		t.Fatal("expected HasPreview=false before binary exists")
+	}
+	prevBin := filepath.Join(mgr.PreviewDir("demo"), "app.bin")
+	if err := os.MkdirAll(filepath.Dir(prevBin), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(prevBin, []byte("bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if !mgr.HasPreview("demo") {
+		t.Fatal("expected HasPreview=true after creating preview binary")
+	}
+
+	// requestOrigin respects X-Forwarded-Proto
+	reqPlain := httptest.NewRequest(http.MethodGet, "http://paas.local:8080/apps/demo/", nil)
+	if got := requestOrigin(reqPlain); got != "http://paas.local:8080" {
+		t.Fatalf("requestOrigin(http) = %q", got)
+	}
+	reqHTTPS := httptest.NewRequest(http.MethodGet, "http://paas.example.com/apps/demo/", nil)
+	reqHTTPS.Header.Set("X-Forwarded-Proto", "https")
+	if got := requestOrigin(reqHTTPS); got != "https://paas.example.com" {
+		t.Fatalf("requestOrigin(https) = %q", got)
+	}
+}

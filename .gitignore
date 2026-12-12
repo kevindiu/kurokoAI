@@ -3,6 +3,8 @@ bin/
 /dist/
 *.exe
 *.bin
+coverage.out
+coverage.html
 
 # Local data & runtime
 data/

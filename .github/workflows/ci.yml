@@ -1,0 +1,75 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  backend:
+    name: Go Vet, Unit & PG18 Integration Tests
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_USER: kuroko
+          POSTGRES_PASSWORD: kuroko
+          POSTGRES_DB: kuroko_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U kuroko -d kuroko_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Go vet
+        run: go vet ./...
+
+      - name: Run Go unit tests with race detector & coverage
+        run: |
+          go test -race -coverprofile=coverage.out ./...
+          go tool cover -func=coverage.out | tail -n 1
+
+      - name: Run PostgreSQL 18 isolation & lifecycle integration tests
+        env:
+          TEST_DATABASE_URL: postgres://kuroko:kuroko@127.0.0.1:5432/kuroko_test?sslmode=disable
+        run: go test -tags=integration -v ./internal/db
+
+      - name: Build server binary
+        run: go build -trimpath -o bin/kuroko ./cmd/kuroko
+
+  frontend:
+    name: Web Typecheck, Unit Tests & Production Build
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run frontend unit tests
+        run: npm test
+
+      - name: Typecheck & build production bundle
+        run: npm run build

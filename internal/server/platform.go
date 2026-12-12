@@ -231,6 +231,9 @@ func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) audit(r *http.Request, topicID *uuid.UUID, actor, action, target, detail string) {
+	if s.store == nil {
+		return
+	}
 	ip := ""
 	if r != nil {
 		ip = r.Header.Get("X-Forwarded-For")
