@@ -42,7 +42,20 @@ func (p *GeminiProvider) Generate(ctx context.Context, req Request, onStream fun
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "user":
-			contents = append(contents, genai.NewContentFromText(m.Content, genai.RoleUser))
+			if len(m.Attachments) > 0 {
+				parts := make([]*genai.Part, 0, len(m.Attachments)+1)
+				for _, att := range m.Attachments {
+					if strings.HasPrefix(att.MimeType, "image/") || att.MimeType == "application/pdf" {
+						parts = append(parts, genai.NewPartFromBytes(att.Data, att.MimeType))
+					}
+				}
+				if m.Content != "" {
+					parts = append(parts, genai.NewPartFromText(m.Content))
+				}
+				contents = append(contents, &genai.Content{Role: genai.RoleUser, Parts: parts})
+			} else {
+				contents = append(contents, genai.NewContentFromText(m.Content, genai.RoleUser))
+			}
 		case "assistant":
 			var parts []*genai.Part
 			if m.Content != "" {

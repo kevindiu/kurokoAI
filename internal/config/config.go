@@ -124,6 +124,7 @@ type RuntimeSettings struct {
 	ContextBudgetTokens int              `json:"context_budget_tokens"`
 	AutoProposeApps     bool             `json:"auto_propose_apps"`
 	DeveloperMode       bool             `json:"developer_mode"`
+	RequireMCPApproval  bool             `json:"require_mcp_approval"`
 }
 
 // DefaultRuntimeSettings builds initial settings seeded from environment variables.
@@ -217,6 +218,7 @@ func DefaultRuntimeSettings(cfg *Config) RuntimeSettings {
 		ContextBudgetTokens: 64000,
 		AutoProposeApps:     true,
 		DeveloperMode:       false,
+		RequireMCPApproval:  true,
 	}
 }
 

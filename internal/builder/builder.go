@@ -205,12 +205,25 @@ func (b *Builder) BuildApp(ctx context.Context, topic *db.Topic, spec, changelog
 }
 
 // RollbackApp instantaneously switches a topic app back to a previous verified release version.
-func (b *Builder) RollbackApp(ctx context.Context, topic *db.Topic, version int) error {
+// If restoreDB is true and a pre-upgrade db_backup.sql snapshot exists for that version, it restores the topic's isolated PostgreSQL DB too.
+func (b *Builder) RollbackApp(ctx context.Context, topic *db.Topic, version int, restoreDB bool) error {
 	appRoot := b.runtime.AppDir(topic.Slug)
 	relTarget := fmt.Sprintf("releases/v%d", version)
 	if _, err := os.Stat(filepath.Join(appRoot, relTarget, "app.bin")); err != nil {
 		return fmt.Errorf("release v%d not found: %w", version, err)
 	}
+
+	b.runtime.Stop(topic.Slug)
+
+	if restoreDB && topic.AppDBName != "" {
+		backupPath := filepath.Join(appRoot, relTarget, "db_backup.sql")
+		if _, err := os.Stat(backupPath); err == nil {
+			if err := b.restoreTopicDBSnapshot(ctx, topic, backupPath); err != nil {
+				return fmt.Errorf("restore topic db snapshot: %w", err)
+			}
+		}
+	}
+
 	if err := swapCurrentRelease(appRoot, relTarget); err != nil {
 		return err
 	}
@@ -220,6 +233,36 @@ func (b *Builder) RollbackApp(ctx context.Context, topic *db.Topic, version int)
 	topic.AppVersion = version
 	topic.AppStatus = "ready"
 	return b.runtime.Restart(ctx, topic)
+}
+
+// HasDBBackup reports whether a pre-upgrade SQL snapshot exists for a given release version.
+func (b *Builder) HasDBBackup(slug string, version int) bool {
+	p := filepath.Join(b.runtime.AppDir(slug), "releases", fmt.Sprintf("v%d", version), "db_backup.sql")
+	_, err := os.Stat(p)
+	return err == nil
+}
+
+func (b *Builder) restoreTopicDBSnapshot(ctx context.Context, topic *db.Topic, backupPath string) error {
+	psql, err := exec.LookPath("psql")
+	if err != nil {
+		return fmt.Errorf("psql not installed in container; cannot restore SQL snapshot")
+	}
+	dsn, err := b.store.AdminDSNForTopic(topic.AppDBName)
+	if err != nil {
+		return err
+	}
+	resCtx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
+	// Reset public schema cleanly before replaying the pg_dump snapshot
+	resetCmd := exec.CommandContext(resCtx, psql, dsn, "-v", "ON_ERROR_STOP=1", "-c", "DROP SCHEMA IF EXISTS public CASCADE; CREATE SCHEMA public;")
+	if out, err := resetCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("reset schema: %w (%s)", err, string(out))
+	}
+	restoreCmd := exec.CommandContext(resCtx, psql, dsn, "-v", "ON_ERROR_STOP=1", "-f", backupPath)
+	if out, err := restoreCmd.CombinedOutput(); err != nil {
+		return fmt.Errorf("replay backup: %w (%s)", err, string(out))
+	}
+	return nil
 }
 
 // ReadCurrentSource returns the active main.go source code for a topic app (used in Developer Mode).
@@ -484,6 +527,7 @@ You write single-file, production-grade Go web apps (package main) that solve a 
    - Use html/template (or html.EscapeString) for ALL user-supplied data to prevent XSS.
    - Make the UI warm, spacious, intuitive for non-technical users, and match the user's language (e.g. Traditional Chinese / Cantonese if they wrote in Chinese, English if English).
 
-5. **MetaState & Live Sync**:
+5. **MetaState & Zero-Refresh Live Sync (PostgreSQL LISTEN/NOTIFY)**:
    - Always provide a meaningful MetaState function in appkit.Config that queries Postgres and returns a concise JSON summary (counts, totals, recent items) so the Chat Agent always knows the current state of the app!
+   - For real-time zero-refresh sync when the Chat Agent updates data, expose GET /events using app.SSE(w, r) + app.ListenNotify(r.Context(), "app_updated", func(_ string) { sse.PatchElements("#app-content", "outer", renderContent(r.Context())) }), and attach data-init="@get('/apps/.../events')" on the main #app-content container so open browser tabs update live without F5!
 `

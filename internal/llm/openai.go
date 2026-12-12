@@ -2,8 +2,10 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/openai/openai-go/v3"
 	"github.com/openai/openai-go/v3/option"
@@ -42,7 +44,29 @@ func (p *OpenAIProvider) Generate(ctx context.Context, req Request, onStream fun
 		case "system":
 			msgs = append(msgs, openai.SystemMessage(m.Content))
 		case "user":
-			msgs = append(msgs, openai.UserMessage(m.Content))
+			if len(m.Attachments) > 0 {
+				parts := make([]openai.ChatCompletionContentPartUnionParam, 0, len(m.Attachments)+1)
+				if m.Content != "" {
+					parts = append(parts, openai.TextContentPart(m.Content))
+				}
+				for _, att := range m.Attachments {
+					b64 := base64.StdEncoding.EncodeToString(att.Data)
+					dataURI := fmt.Sprintf("data:%s;base64,%s", att.MimeType, b64)
+					if strings.HasPrefix(att.MimeType, "image/") {
+						parts = append(parts, openai.ImageContentPart(openai.ChatCompletionContentPartImageImageURLParam{
+							URL: dataURI,
+						}))
+					} else if att.MimeType == "application/pdf" {
+						parts = append(parts, openai.FileContentPart(openai.ChatCompletionContentPartFileFileParam{
+							Filename: param.NewOpt(att.Filename),
+							FileData: param.NewOpt(dataURI),
+						}))
+					}
+				}
+				msgs = append(msgs, openai.UserMessage(parts))
+			} else {
+				msgs = append(msgs, openai.UserMessage(m.Content))
+			}
 		case "tool":
 			msgs = append(msgs, openai.ToolMessage(m.Content, m.ToolCallID))
 		case "assistant":

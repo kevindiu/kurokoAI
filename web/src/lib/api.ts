@@ -39,6 +39,7 @@ export interface AppVersion {
   changelog: string;
   build_log: string;
   status: string;
+  has_db_backup?: boolean;
   created_at: string;
 }
 
@@ -100,6 +101,23 @@ export interface RuntimeSettings {
   context_budget_tokens: number;
   auto_propose_apps: boolean;
   developer_mode: boolean;
+  require_mcp_approval: boolean;
+}
+
+export interface ApprovalRequest {
+  approval_id: string;
+  tool_name: string;
+  arguments: string;
+  reason: string;
+}
+
+export interface DriftSuggestion {
+  message_id: string;
+  suggested_title: string;
+  suggested_slug: string;
+  suggested_icon: string;
+  summary: string;
+  reason: string;
 }
 
 export interface MCPServer {
@@ -122,10 +140,12 @@ export interface AppProposal {
 export interface AGUIEvent {
   type:
     | "topic_routed"
+    | "topic_drift"
     | "status"
     | "text_delta"
     | "tool_start"
     | "tool_end"
+    | "approval_required"
     | "app_proposal"
     | "app_build_progress"
     | "app_ready"
@@ -160,7 +180,8 @@ export const api = {
     }),
   logout: () => reqJSON("/api/auth/logout", { method: "POST" }),
 
-  listTopics: () => reqJSON<{ topics: Topic[] }>("/api/topics"),
+  listTopics: (includeArchived = false) =>
+    reqJSON<{ topics: Topic[] }>(`/api/topics${includeArchived ? "?archived=true" : ""}`),
   getTopic: (id: string) => reqJSON<TopicDetail>(`/api/topics/${id}`),
   updateTopic: (id: string, patch: Partial<Topic>) =>
     reqJSON<{ topic: Topic }>(`/api/topics/${id}`, {
@@ -168,6 +189,30 @@ export const api = {
       body: JSON.stringify(patch),
     }),
   deleteTopic: (id: string) => reqJSON(`/api/topics/${id}`, { method: "DELETE" }),
+  mergeTopic: (targetId: string, sourceTopicId: string) =>
+    reqJSON<{ merged: boolean }>(`/api/topics/${targetId}/merge`, {
+      method: "POST",
+      body: JSON.stringify({ source_topic_id: sourceTopicId }),
+    }),
+  splitTopic: (
+    sourceTopicId: string,
+    payload: {
+      from_message_id: string;
+      title: string;
+      slug: string;
+      icon: string;
+      summary: string;
+    }
+  ) =>
+    reqJSON<{ topic: Topic }>(`/api/topics/${sourceTopicId}/split`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  approveTool: (approvalId: string, approved: boolean) =>
+    reqJSON<{ resolved: boolean }>("/api/ag-ui/approve", {
+      method: "POST",
+      body: JSON.stringify({ approval_id: approvalId, approved }),
+    }),
 
   uploadFile: async (topicId: string, file: File) => {
     const fd = new FormData();
@@ -190,10 +235,10 @@ export const api = {
         body: JSON.stringify({ spec, changelog }),
       }
     ),
-  rollbackTopicApp: (topicId: string, version: number) =>
+  rollbackTopicApp: (topicId: string, version: number, restoreDB = false) =>
     reqJSON<{ topic: Topic }>(`/api/topics/${topicId}/app/rollback`, {
       method: "POST",
-      body: JSON.stringify({ version }),
+      body: JSON.stringify({ version, restore_db: restoreDB }),
     }),
   getAppSource: (topicId: string) =>
     reqJSON<{ source: string; version: number }>(`/api/topics/${topicId}/app/source`),
@@ -221,7 +266,7 @@ export const api = {
 };
 
 export async function streamAGUIChat(
-  payload: { topic_id?: string; message: string },
+  payload: { topic_id?: string; message: string; file_ids?: string[] },
   onEvent: (ev: AGUIEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {

@@ -24,18 +24,19 @@ import (
 
 // AGUIEvent represents a real-time Agent-User Interaction event streamed over SSE to the Main Shell.
 type AGUIEvent struct {
-	Type    string `json:"type"` // topic_routed, status, text_delta, tool_start, tool_end, app_proposal, app_build_progress, app_ready, done, error
+	Type    string `json:"type"` // topic_routed, topic_drift, status, text_delta, tool_start, tool_end, approval_required, app_proposal, app_build_progress, app_ready, done, error
 	Payload any    `json:"payload"`
 }
 
 // ChatRequest is sent by the Main Shell to initiate an Omni-Chat or Topic-scoped turn.
 type ChatRequest struct {
-	TopicID *uuid.UUID `json:"topic_id,omitempty"`
-	Message string     `json:"message"`
+	TopicID *uuid.UUID  `json:"topic_id,omitempty"`
+	Message string      `json:"message"`
+	FileIDs []uuid.UUID `json:"file_ids,omitempty"`
 }
 
 // Harness orchestrates topic routing, context compaction, multi-step tool execution,
-// MCP bridge calls, and on-demand Go Topic Web App creation/evolution.
+// MCP bridge calls, HITL approval gates, and on-demand Go Topic Web App creation/evolution.
 type Harness struct {
 	cfg         *config.Config
 	store       *db.Store
@@ -44,6 +45,7 @@ type Harness struct {
 	builder     *builder.Builder
 	runtime     *appruntime.Manager
 	mcp         *mcpclient.Manager
+	approvals   *ApprovalBroker
 }
 
 func New(
@@ -63,7 +65,13 @@ func New(
 		builder:     appBuilder,
 		runtime:     rt,
 		mcp:         mcpMgr,
+		approvals:   NewApprovalBroker(),
 	}
+}
+
+// ResolveApproval delivers a Human-in-the-Loop approval decision from the UI.
+func (h *Harness) ResolveApproval(approvalID string, approved bool) bool {
+	return h.approvals.Resolve(approvalID, approved)
 }
 
 // RunTurn executes a full conversational agent turn, streaming AG-UI events via emit.
@@ -99,6 +107,27 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 		return err
 	}
 
+	// 2b. Optional Topic Drift Detection when chatting inside an existing established topic
+	if req.TopicID != nil && !routed.Created && t.MessageCount >= 4 {
+		go func(topicCopy db.Topic, msgID uuid.UUID, msgText string) {
+			driftCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if sug, err := h.topicRouter.DetectDrift(driftCtx, &topicCopy, msgText); err == nil && sug != nil {
+				emit(AGUIEvent{
+					Type: "topic_drift",
+					Payload: map[string]any{
+						"message_id":      msgID,
+						"suggested_title": sug.SuggestedTitle,
+						"suggested_slug":  sug.SuggestedSlug,
+						"suggested_icon":  sug.SuggestedIcon,
+						"summary":         sug.Summary,
+						"reason":          sug.Reason,
+					},
+				})
+			}
+		}(*t, userMsg.ID, req.Message)
+	}
+
 	// 3. Load history & perform active context compaction if approaching budget
 	history, err := h.store.ListMessages(ctx, t.ID, 80)
 	if err != nil {
@@ -106,9 +135,13 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 	}
 	history = h.maybeCompactHistory(ctx, t, history, emit)
 
+	// 3b. Load multimodal attachments (images/PDFs) referenced in this turn
+	attachments := h.loadMultimodalAttachments(ctx, t.ID, req.FileIDs)
+
 	// 4. Assemble dynamic system prompt (topic memory + uploaded files + live App _meta/state)
 	systemPrompt := h.buildSystemPrompt(ctx, t)
-	tools := h.buildToolDefs(t)
+	loadedMCPTools := map[string]llm.ToolDef{}
+	tools := h.buildToolDefs(t, loadedMCPTools)
 
 	// Convert persisted history to llm.Messages
 	llmMsgs := make([]llm.Message, 0, len(history))
@@ -117,6 +150,9 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 			Role:       m.Role,
 			Content:    m.Content,
 			ToolCallID: m.ToolCallID,
+		}
+		if m.ID == userMsg.ID && len(attachments) > 0 {
+			lm.Attachments = attachments
 		}
 		for _, tc := range m.ToolCalls {
 			lm.ToolCalls = append(lm.ToolCalls, llm.ToolCall{
@@ -185,7 +221,7 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 				},
 			})
 
-			resultStr, toolErr := h.executeTool(ctx, t, tc, emit)
+			resultStr, toolErr := h.executeTool(ctx, t, tc, loadedMCPTools, emit)
 			if toolErr != nil {
 				resultStr = fmt.Sprintf(`{"error": %q}`, toolErr.Error())
 			}
@@ -219,11 +255,11 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 			})
 		}
 
-		// Refresh topic metadata & tools in case build_topic_app just created an app
+		// Refresh topic metadata & tools in case build_topic_app or search_mcp_tools unlocked new tools
 		if refreshed, err := h.store.GetTopicByID(ctx, t.ID); err == nil {
 			t = refreshed
-			tools = h.buildToolDefs(t)
 		}
+		tools = h.buildToolDefs(t, loadedMCPTools)
 
 		if step == maxSteps-1 {
 			emit(AGUIEvent{Type: "text_delta", Payload: map[string]string{"delta": "\n\n(Reached maximum tool steps for this turn.)"}})
@@ -287,7 +323,7 @@ func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic) string {
 	return sb.String()
 }
 
-func (h *Harness) buildToolDefs(t *db.Topic) []llm.ToolDef {
+func (h *Harness) buildToolDefs(t *db.Topic, loadedMCPTools map[string]llm.ToolDef) []llm.ToolDef {
 	tools := []llm.ToolDef{
 		{
 			Name:        "propose_web_app",
@@ -373,15 +409,48 @@ func (h *Harness) buildToolDefs(t *db.Topic) []llm.ToolDef {
 		)
 	}
 
-	// Append connected MCP server tools
-	if h.mcp != nil {
-		tools = append(tools, h.mcp.ToolDefs()...)
+	// Deferred MCP Tool Loading: expose directly when <= 8 tools; otherwise expose search_mcp_tools + dynamically activated tools
+	if h.mcp != nil && h.mcp.ToolCount() > 0 {
+		if h.mcp.ToolCount() <= 8 {
+			tools = append(tools, h.mcp.ToolDefs()...)
+		} else {
+			tools = append(tools, llm.ToolDef{
+				Name:        "search_mcp_tools",
+				Description: fmt.Sprintf("Search and activate external MCP tools on demand (%s). Call this with a keyword before using an external MCP tool.", strings.Join(h.mcp.ServerSummaries(), ", ")),
+				Parameters: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"query": map[string]any{"type": "string", "description": "Keyword to match MCP server or tool name"},
+					},
+					"required": []string{"query"},
+				},
+			})
+			for _, def := range loadedMCPTools {
+				tools = append(tools, def)
+			}
+		}
 	}
 	return tools
 }
 
-func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall, emit func(AGUIEvent)) (string, error) {
+func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall, loadedMCPTools map[string]llm.ToolDef, emit func(AGUIEvent)) (string, error) {
 	switch tc.Name {
+	case "search_mcp_tools":
+		var args struct {
+			Query string `json:"query"`
+		}
+		_ = json.Unmarshal(tc.Arguments, &args)
+		matched := h.mcp.SearchTools(args.Query, 8)
+		var names []string
+		for _, def := range matched {
+			loadedMCPTools[def.Name] = def
+			names = append(names, def.Name+": "+def.Description)
+		}
+		out, _ := json.Marshal(map[string]any{
+			"activated_tools": names,
+			"note":            "These tools are now active and callable on your next step.",
+		})
+		return string(out), nil
 	case "propose_web_app":
 		var args struct {
 			Title    string   `json:"title"`
@@ -504,10 +573,72 @@ func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall,
 
 	default:
 		if h.mcp != nil && h.mcp.IsMCPTool(tc.Name) {
+			// Human-in-the-Loop (HITL) approval gate for external MCP tool invocations
+			if h.llmRouter.Settings().RequireMCPApproval {
+				approvalID := uuid.New().String()
+				emit(AGUIEvent{
+					Type: "approval_required",
+					Payload: map[string]any{
+						"approval_id": approvalID,
+						"tool_name":   tc.Name,
+						"arguments":   string(tc.Arguments),
+						"reason":      "External MCP tool requires your approval before running.",
+					},
+				})
+				approved, err := h.approvals.Wait(ctx, approvalID, 2*time.Minute)
+				if err != nil {
+					return "", fmt.Errorf("approval aborted: %w", err)
+				}
+				if !approved {
+					return `{"denied": true, "message": "The user declined running this external tool."}`, nil
+				}
+			}
 			return h.mcp.Call(ctx, tc.Name, tc.Arguments)
 		}
 		return "", fmt.Errorf("unknown tool %q", tc.Name)
 	}
+}
+
+func (h *Harness) loadMultimodalAttachments(ctx context.Context, topicID uuid.UUID, fileIDs []uuid.UUID) []llm.Attachment {
+	files, err := h.store.ListTopicFiles(ctx, topicID)
+	if err != nil || len(files) == 0 {
+		return nil
+	}
+	wantIDs := map[uuid.UUID]bool{}
+	for _, id := range fileIDs {
+		wantIDs[id] = true
+	}
+	cutoff := time.Now().Add(-5 * time.Minute)
+	var out []llm.Attachment
+	for _, f := range files {
+		if len(out) >= 4 {
+			break
+		}
+		if !(strings.HasPrefix(f.MimeType, "image/") || f.MimeType == "application/pdf") {
+			continue
+		}
+		// Attach if explicitly selected OR uploaded within the last 5 minutes
+		if len(wantIDs) > 0 {
+			if !wantIDs[f.ID] {
+				continue
+			}
+		} else if f.CreatedAt.Before(cutoff) {
+			continue
+		}
+		if f.SizeBytes > 10<<20 { // cap inline vision payload at 10MB
+			continue
+		}
+		data, err := os.ReadFile(f.DiskPath)
+		if err != nil {
+			continue
+		}
+		out = append(out, llm.Attachment{
+			Filename: f.Filename,
+			MimeType: f.MimeType,
+			Data:     data,
+		})
+	}
+	return out
 }
 
 // maybeCompactHistory triggers Active Context Compaction when estimated tokens exceed 75% of budget.

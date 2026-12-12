@@ -340,17 +340,30 @@ export function SettingsModal({
                 }
               />
             </div>
-            <label className="flex items-center gap-2.5 pt-6 text-sm text-slate-700 cursor-pointer">
-              <input
-                type="checkbox"
-                checked={settings.developer_mode}
-                onChange={(e) =>
-                  setSettings({ ...settings, developer_mode: e.target.checked })
-                }
-                className="h-4 w-4 rounded accent-slate-900"
-              />
-              Show Developer Mode (Traces, SQL Schemas, Go Source)
-            </label>
+            <div className="space-y-2.5 pt-2">
+              <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.developer_mode}
+                  onChange={(e) =>
+                    setSettings({ ...settings, developer_mode: e.target.checked })
+                  }
+                  className="h-4 w-4 rounded accent-slate-900"
+                />
+                Show Developer Mode (Traces, SQL Schemas, Go Source)
+              </label>
+              <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.require_mcp_approval}
+                  onChange={(e) =>
+                    setSettings({ ...settings, require_mcp_approval: e.target.checked })
+                  }
+                  className="h-4 w-4 rounded accent-slate-900"
+                />
+                Require Human Approval (HITL) before running external MCP tools
+              </label>
+            </div>
           </div>
         </div>
       )}

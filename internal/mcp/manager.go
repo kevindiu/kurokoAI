@@ -121,6 +121,53 @@ func (m *Manager) ToolDefs() []llm.ToolDef {
 	return out
 }
 
+// ToolCount returns the total number of discovered MCP tools across connected servers.
+func (m *Manager) ToolCount() int {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return len(m.tools)
+}
+
+// SearchTools matches MCP tools by keyword across server name, tool name, and description
+// to support Deferred Tool Loading when many MCP servers are connected.
+func (m *Manager) SearchTools(query string, limit int) []llm.ToolDef {
+	if limit <= 0 {
+		limit = 8
+	}
+	q := strings.ToLower(strings.TrimSpace(query))
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+
+	var out []llm.ToolDef
+	for _, b := range m.tools {
+		if q == "" ||
+			strings.Contains(strings.ToLower(b.Def.Name), q) ||
+			strings.Contains(strings.ToLower(b.Def.Description), q) ||
+			strings.Contains(strings.ToLower(b.ServerName), q) {
+			out = append(out, b.Def)
+			if len(out) >= limit {
+				break
+			}
+		}
+	}
+	return out
+}
+
+// ServerSummaries lists connected MCP server names and their tool counts for compact system prompts.
+func (m *Manager) ServerSummaries() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	counts := map[string]int{}
+	for _, b := range m.tools {
+		counts[b.ServerName]++
+	}
+	out := make([]string, 0, len(counts))
+	for srv, n := range counts {
+		out = append(out, fmt.Sprintf("%s (%d tools)", srv, n))
+	}
+	return out
+}
+
 // IsMCPTool reports whether a tool name belongs to a connected MCP server.
 func (m *Manager) IsMCPTool(name string) bool {
 	m.mu.RLock()

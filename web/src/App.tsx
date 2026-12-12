@@ -3,18 +3,24 @@ import {
   api,
   streamAGUIChat,
   type AppProposal,
+  type ApprovalRequest,
+  type DriftSuggestion,
   type Topic,
   type TopicDetail,
 } from "@/lib/api";
-import { Button, Input } from "@/components/ui/primitives";
+import { Button, Input, Modal } from "@/components/ui/primitives";
 import { TopicHome } from "@/components/TopicHome";
 import { WorkspaceView, type LiveTrace } from "@/components/WorkspaceView";
 import { SettingsModal } from "@/components/SettingsModal";
 import {
   AppWindow,
+  Archive,
   Code2,
+  GitMerge,
   Home,
   Lock,
+  Pencil,
+  Pin,
   Plus,
   Settings,
   Trash2,
@@ -27,6 +33,7 @@ export function App() {
   const [authError, setAuthError] = useState("");
 
   const [topics, setTopics] = useState<Topic[]>([]);
+  const [showArchived, setShowArchived] = useState(false);
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
   const [detail, setDetail] = useState<TopicDetail | null>(null);
 
@@ -35,6 +42,8 @@ export function App() {
   const [statusText, setStatusText] = useState("");
   const [buildStage, setBuildStage] = useState("");
   const [proposal, setProposal] = useState<AppProposal | null>(null);
+  const [approval, setApproval] = useState<ApprovalRequest | null>(null);
+  const [drift, setDrift] = useState<DriftSuggestion | null>(null);
   const [traces, setTraces] = useState<LiveTrace[]>([]);
   const [appReloadKey, setAppReloadKey] = useState(0);
 
@@ -42,14 +51,18 @@ export function App() {
   const [developerMode, setDeveloperMode] = useState(false);
   const [errorBanner, setErrorBanner] = useState("");
 
+  // Merge topic modal state
+  const [mergeSource, setMergeSource] = useState<Topic | null>(null);
+  const [mergeTargetId, setMergeTargetId] = useState("");
+
   const loadTopics = useCallback(async () => {
     try {
-      const res = await api.listTopics();
+      const res = await api.listTopics(showArchived);
       setTopics(res.topics);
     } catch {
       // handled by auth gate if 401
     }
-  }, []);
+  }, [showArchived]);
 
   const loadDetail = useCallback(async (id: string) => {
     try {
@@ -78,8 +91,16 @@ export function App() {
   }, [loadTopics]);
 
   useEffect(() => {
+    if (authenticated && authChecked) {
+      loadTopics();
+    }
+  }, [showArchived, authenticated, authChecked, loadTopics]);
+
+  useEffect(() => {
     if (selectedTopicId) {
       setProposal(null);
+      setApproval(null);
+      setDrift(null);
       setTraces([]);
       loadDetail(selectedTopicId);
     } else {
@@ -101,74 +122,85 @@ export function App() {
   };
 
   const runChat = useCallback(
-    async (message: string, topicId?: string) => {
+    async (message: string, topicId?: string, fileIds?: string[]) => {
       setSending(true);
       setErrorBanner("");
       setStreamingText("");
       setStatusText("Starting...");
       setBuildStage("");
       setProposal(null);
+      setApproval(null);
+      setDrift(null);
       setTraces([]);
 
       let activeTopicId = topicId;
 
       try {
-        await streamAGUIChat({ topic_id: topicId, message }, (ev) => {
-          switch (ev.type) {
-            case "topic_routed": {
-              const t = ev.payload.topic as Topic;
-              activeTopicId = t.id;
-              setSelectedTopicId(t.id);
-              loadTopics();
-              loadDetail(t.id);
-              break;
+        await streamAGUIChat(
+          { topic_id: topicId, message, file_ids: fileIds },
+          (ev) => {
+            switch (ev.type) {
+              case "topic_routed": {
+                const t = ev.payload.topic as Topic;
+                activeTopicId = t.id;
+                setSelectedTopicId(t.id);
+                loadTopics();
+                loadDetail(t.id);
+                break;
+              }
+              case "topic_drift":
+                setDrift(ev.payload as unknown as DriftSuggestion);
+                break;
+              case "status":
+                setStatusText(String(ev.payload.text || ""));
+                break;
+              case "text_delta":
+                setStreamingText((prev) => prev + String(ev.payload.delta || ""));
+                break;
+              case "tool_start":
+                setTraces((prev) => [
+                  ...prev,
+                  {
+                    id: String(ev.payload.id),
+                    name: String(ev.payload.name),
+                    status: "running",
+                  },
+                ]);
+                break;
+              case "tool_end":
+                setTraces((prev) =>
+                  prev.map((tr) =>
+                    tr.id === String(ev.payload.id)
+                      ? { ...tr, status: ev.payload.ok ? "done" : "error" }
+                      : tr
+                  )
+                );
+                break;
+              case "approval_required":
+                setApproval(ev.payload as unknown as ApprovalRequest);
+                break;
+              case "app_proposal":
+                setProposal(ev.payload as unknown as AppProposal);
+                break;
+              case "app_build_progress":
+                setBuildStage(String(ev.payload.detail || "Building web app..."));
+                break;
+              case "app_ready":
+                setBuildStage("");
+                setAppReloadKey((k) => k + 1);
+                if (activeTopicId) loadDetail(activeTopicId);
+                loadTopics();
+                break;
+              case "error":
+                setErrorBanner(String(ev.payload.message || "Unexpected error"));
+                break;
+              case "done":
+                if (activeTopicId) loadDetail(activeTopicId);
+                loadTopics();
+                break;
             }
-            case "status":
-              setStatusText(String(ev.payload.text || ""));
-              break;
-            case "text_delta":
-              setStreamingText((prev) => prev + String(ev.payload.delta || ""));
-              break;
-            case "tool_start":
-              setTraces((prev) => [
-                ...prev,
-                {
-                  id: String(ev.payload.id),
-                  name: String(ev.payload.name),
-                  status: "running",
-                },
-              ]);
-              break;
-            case "tool_end":
-              setTraces((prev) =>
-                prev.map((tr) =>
-                  tr.id === String(ev.payload.id)
-                    ? { ...tr, status: ev.payload.ok ? "done" : "error" }
-                    : tr
-                )
-              );
-              break;
-            case "app_proposal":
-              setProposal(ev.payload as unknown as AppProposal);
-              break;
-            case "app_build_progress":
-              setBuildStage(String(ev.payload.detail || "Building web app..."));
-              break;
-            case "app_ready":
-              setBuildStage("");
-              setAppReloadKey((k) => k + 1);
-              if (activeTopicId) loadDetail(activeTopicId);
-              loadTopics();
-              break;
-            case "error":
-              setErrorBanner(String(ev.payload.message || "Unexpected error"));
-              break;
-            case "done":
-              if (activeTopicId) loadDetail(activeTopicId);
-              loadTopics();
-              break;
           }
-        });
+        );
       } catch (e) {
         setErrorBanner((e as Error).message);
       } finally {
@@ -176,10 +208,74 @@ export function App() {
         setStreamingText("");
         setStatusText("");
         setBuildStage("");
+        setApproval(null);
       }
     },
     [loadDetail, loadTopics]
   );
+
+  const handleResolveApproval = async (approvalId: string, approved: boolean) => {
+    setApproval(null);
+    try {
+      await api.approveTool(approvalId, approved);
+    } catch (e) {
+      setErrorBanner((e as Error).message);
+    }
+  };
+
+  const handleAcceptDrift = async (d: DriftSuggestion) => {
+    if (!detail) return;
+    try {
+      const res = await api.splitTopic(detail.topic.id, {
+        from_message_id: d.message_id,
+        title: d.suggested_title,
+        slug: d.suggested_slug,
+        icon: d.suggested_icon,
+        summary: d.summary,
+      });
+      setDrift(null);
+      setSelectedTopicId(res.topic.id);
+      loadTopics();
+    } catch (e) {
+      setErrorBanner((e as Error).message);
+    }
+  };
+
+  const handleRenameTopic = async (t: Topic, e: React.MouseEvent) => {
+    e.stopPropagation();
+    const nextTitle = prompt("Rename topic:", t.title);
+    if (!nextTitle || nextTitle.trim() === "" || nextTitle === t.title) return;
+    await api.updateTopic(t.id, { title: nextTitle.trim() });
+    loadTopics();
+    if (selectedTopicId === t.id) loadDetail(t.id);
+  };
+
+  const handleTogglePin = async (t: Topic, e: React.MouseEvent) => {
+    e.stopPropagation();
+    await api.updateTopic(t.id, { pinned: !t.pinned });
+    loadTopics();
+  };
+
+  const handleToggleArchive = async (t: Topic, e: React.MouseEvent) => {
+    e.stopPropagation();
+    await api.updateTopic(t.id, { archived: !t.archived });
+    if (!t.archived && selectedTopicId === t.id) {
+      setSelectedTopicId(null);
+      setDetail(null);
+    }
+    loadTopics();
+  };
+
+  const handleConfirmMerge = async () => {
+    if (!mergeSource || !mergeTargetId) return;
+    await api.mergeTopic(mergeTargetId, mergeSource.id);
+    const nextId = mergeTargetId;
+    setMergeSource(null);
+    setMergeTargetId("");
+    setSelectedTopicId(nextId);
+    loadTopics();
+    loadDetail(nextId);
+  };
 
   const handleDeleteTopic = async (id: string, e: React.MouseEvent) => {
     e.stopPropagation();
@@ -262,43 +358,101 @@ export function App() {
           </button>
         </div>
 
-        <div className="px-4 pt-2 pb-1 text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-          Topic Spaces
+        <div className="flex items-center justify-between px-4 pt-2 pb-1">
+          <span className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
+            Topic Spaces
+          </span>
+          <button
+            onClick={() => setShowArchived((v) => !v)}
+            className={`text-[11px] font-medium cursor-pointer ${
+              showArchived ? "text-blue-600" : "text-slate-400 hover:text-slate-600"
+            }`}
+          >
+            {showArchived ? "Hide Archived" : "Archived"}
+          </button>
         </div>
 
         <div className="flex-1 overflow-y-auto px-2 space-y-0.5">
-          {topics.map((t) => (
-            <div
-              key={t.id}
-              onClick={() => setSelectedTopicId(t.id)}
-              className={`group flex items-center justify-between rounded-lg px-2.5 py-2 text-sm cursor-pointer transition-colors ${
-                selectedTopicId === t.id
-                  ? "bg-slate-900 text-white"
-                  : "text-slate-700 hover:bg-slate-100"
-              }`}
-            >
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="shrink-0">{t.icon || "💬"}</span>
-                <span className="truncate">{t.title}</span>
+          {topics.map((t) => {
+            const active = selectedTopicId === t.id;
+            return (
+              <div
+                key={t.id}
+                onClick={() => setSelectedTopicId(t.id)}
+                className={`group flex items-center justify-between rounded-lg px-2.5 py-2 text-sm cursor-pointer transition-colors ${
+                  active
+                    ? "bg-slate-900 text-white"
+                    : "text-slate-700 hover:bg-slate-100"
+                }`}
+              >
+                <div className="flex items-center gap-2 min-w-0">
+                  <span className="shrink-0">{t.icon || "💬"}</span>
+                  <span className={`truncate ${t.archived ? "opacity-50 line-through" : ""}`}>
+                    {t.title}
+                  </span>
+                </div>
+                <div className="flex items-center gap-0.5 shrink-0">
+                  {t.pinned && (
+                    <Pin
+                      className={`h-3 w-3 mr-0.5 ${
+                        active ? "text-amber-300" : "text-amber-500"
+                      }`}
+                    />
+                  )}
+                  {t.app_status === "ready" && (
+                    <AppWindow
+                      className={`h-3.5 w-3.5 group-hover:hidden ${
+                        active ? "text-emerald-300" : "text-emerald-600"
+                      }`}
+                    />
+                  )}
+                  <div className="hidden group-hover:flex items-center gap-0.5">
+                    <button
+                      onClick={(e) => handleTogglePin(t, e)}
+                      className="p-0.5 rounded hover:bg-slate-500/20 cursor-pointer"
+                      title={t.pinned ? "Unpin" : "Pin"}
+                    >
+                      <Pin className="h-3 w-3" />
+                    </button>
+                    <button
+                      onClick={(e) => handleRenameTopic(t, e)}
+                      className="p-0.5 rounded hover:bg-slate-500/20 cursor-pointer"
+                      title="Rename"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    {topics.length > 1 && (
+                      <button
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setMergeSource(t);
+                          setMergeTargetId("");
+                        }}
+                        className="p-0.5 rounded hover:bg-slate-500/20 cursor-pointer"
+                        title="Merge into another topic"
+                      >
+                        <GitMerge className="h-3 w-3" />
+                      </button>
+                    )}
+                    <button
+                      onClick={(e) => handleToggleArchive(t, e)}
+                      className="p-0.5 rounded hover:bg-slate-500/20 cursor-pointer"
+                      title={t.archived ? "Unarchive" : "Archive"}
+                    >
+                      <Archive className="h-3 w-3" />
+                    </button>
+                    <button
+                      onClick={(e) => handleDeleteTopic(t.id, e)}
+                      className="p-0.5 rounded hover:bg-red-500/20 cursor-pointer"
+                      title="Delete topic"
+                    >
+                      <Trash2 className="h-3 w-3 text-red-400" />
+                    </button>
+                  </div>
+                </div>
               </div>
-              <div className="flex items-center gap-1 shrink-0">
-                {t.app_status === "ready" && (
-                  <AppWindow
-                    className={`h-3.5 w-3.5 ${
-                      selectedTopicId === t.id ? "text-emerald-300" : "text-emerald-600"
-                    }`}
-                  />
-                )}
-                <button
-                  onClick={(e) => handleDeleteTopic(t.id, e)}
-                  className="opacity-0 group-hover:opacity-100 p-0.5 rounded hover:bg-red-500/20 cursor-pointer"
-                  title="Delete topic"
-                >
-                  <Trash2 className="h-3.5 w-3.5 text-red-400" />
-                </button>
-              </div>
-            </div>
-          ))}
+            );
+          })}
         </div>
 
         {/* Footer Controls */}
@@ -346,17 +500,22 @@ export function App() {
             statusText={statusText}
             buildStage={buildStage}
             proposal={proposal}
+            approval={approval}
+            drift={drift}
             traces={traces}
             sending={sending}
             developerMode={developerMode}
             appReloadKey={appReloadKey}
-            onSendMessage={(msg) => runChat(msg, detail.topic.id)}
+            onSendMessage={(msg, fileIds) => runChat(msg, detail.topic.id, fileIds)}
             onAcceptProposal={(p) =>
               runChat(
                 `Please build the proposed web app "${p.title}" now. Specification: ${p.spec}`,
                 detail.topic.id
               )
             }
+            onResolveApproval={handleResolveApproval}
+            onAcceptDrift={handleAcceptDrift}
+            onDismissDrift={() => setDrift(null)}
             onRefreshDetail={() => {
               loadDetail(detail.topic.id);
               loadTopics();
@@ -371,6 +530,39 @@ export function App() {
           />
         )}
       </main>
+
+      {/* Merge Topic Modal */}
+      <Modal
+        open={mergeSource !== null}
+        onClose={() => setMergeSource(null)}
+        title={`Merge "${mergeSource?.title || ""}"`}
+        description="Move all messages, memories, and files from this topic into another Topic Space."
+      >
+        <div className="space-y-4">
+          <select
+            className="h-10 w-full rounded-lg border border-slate-200 bg-white px-3 text-sm"
+            value={mergeTargetId}
+            onChange={(e) => setMergeTargetId(e.target.value)}
+          >
+            <option value="">Select destination topic...</option>
+            {topics
+              .filter((t) => t.id !== mergeSource?.id && !t.archived)
+              .map((t) => (
+                <option key={t.id} value={t.id}>
+                  {t.icon} {t.title}
+                </option>
+              ))}
+          </select>
+          <div className="flex justify-end gap-2">
+            <Button variant="outline" onClick={() => setMergeSource(null)}>
+              Cancel
+            </Button>
+            <Button disabled={!mergeTargetId} onClick={handleConfirmMerge}>
+              <GitMerge className="h-4 w-4" /> Merge Topics
+            </Button>
+          </div>
+        </div>
+      </Modal>
 
       <SettingsModal
         open={settingsOpen}

@@ -2,8 +2,10 @@ package llm
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/anthropics/anthropic-sdk-go"
 	"github.com/anthropics/anthropic-sdk-go/option"
@@ -40,7 +42,25 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req Request, onStream 
 	for _, m := range req.Messages {
 		switch m.Role {
 		case "user":
-			msgs = append(msgs, anthropic.NewUserMessage(anthropic.NewTextBlock(m.Content)))
+			if len(m.Attachments) > 0 {
+				blocks := make([]anthropic.ContentBlockParamUnion, 0, len(m.Attachments)+1)
+				for _, att := range m.Attachments {
+					b64 := base64.StdEncoding.EncodeToString(att.Data)
+					if strings.HasPrefix(att.MimeType, "image/") {
+						blocks = append(blocks, anthropic.NewImageBlockBase64(att.MimeType, b64))
+					} else if att.MimeType == "application/pdf" {
+						blocks = append(blocks, anthropic.NewDocumentBlock(anthropic.Base64PDFSourceParam{
+							Data: b64,
+						}))
+					}
+				}
+				if m.Content != "" {
+					blocks = append(blocks, anthropic.NewTextBlock(m.Content))
+				}
+				msgs = append(msgs, anthropic.NewUserMessage(blocks...))
+			} else {
+				msgs = append(msgs, anthropic.NewUserMessage(anthropic.NewTextBlock(m.Content)))
+			}
 		case "tool":
 			msgs = append(msgs, anthropic.NewUserMessage(anthropic.NewToolResultBlock(m.ToolCallID, m.Content, false)))
 		case "assistant":

@@ -20,6 +20,17 @@ type RouteResult struct {
 	Reason     string    `json:"reason,omitempty"`
 }
 
+// DriftSuggestion is returned when a user inside an existing topic clearly switches to an unrelated subject.
+type DriftSuggestion struct {
+	Drifted        bool    `json:"drifted"`
+	Confidence     float64 `json:"confidence"`
+	SuggestedTitle string  `json:"suggested_title"`
+	SuggestedSlug  string  `json:"suggested_slug"`
+	SuggestedIcon  string  `json:"suggested_icon"`
+	Summary        string  `json:"summary"`
+	Reason         string  `json:"reason"`
+}
+
 // Router automatically classifies incoming Omni-Inbox prompts into existing or newly created Topic Spaces.
 type Router struct {
 	store     *db.Store
@@ -203,4 +214,41 @@ func fallbackTitle(msg string) string {
 		return "New Topic"
 	}
 	return msg
+}
+
+// DetectDrift checks whether a new user message inside an existing Topic Space has drifted
+// to a completely different subject and should offer a 1-click split into a new topic.
+func (r *Router) DetectDrift(ctx context.Context, current *db.Topic, userMessage string) (*DriftSuggestion, error) {
+	if current == nil || len(strings.TrimSpace(userMessage)) < 8 {
+		return nil, nil
+	}
+	prompt := fmt.Sprintf(
+		"Current Topic:\n- Title: %s\n- Summary: %s\n- Has App: %v\n\nNew User Message:\n%s\n\n"+
+			"Return STRICT JSON: {\"drifted\":bool,\"confidence\":0.0-1.0,\"suggested_title\":\"...\",\"suggested_slug\":\"kebab-case\",\"suggested_icon\":\"emoji\",\"summary\":\"1 sentence\",\"reason\":\"brief reason\"}.\n"+
+			"Set drifted=true ONLY if the user clearly switched to a completely unrelated life/work topic (NOT follow-up questions, tweaks, or app changes).",
+		current.Title, current.Summary, current.AppStatus == "ready", userMessage,
+	)
+	temp := 0.1
+	resp, err := r.llmRouter.Generate(ctx, llm.RoleFast, llm.Request{
+		System:      "You detect topic drift accurately and conservatively. Return strict JSON only.",
+		Messages:    []llm.Message{{Role: "user", Content: prompt}},
+		MaxTokens:   220,
+		Temperature: &temp,
+		JSONMode:    true,
+	}, nil)
+	if err != nil {
+		return nil, err
+	}
+	var sug DriftSuggestion
+	if err := json.Unmarshal([]byte(extractJSON(resp.Text)), &sug); err != nil {
+		return nil, err
+	}
+	if !sug.Drifted || sug.Confidence < 0.78 {
+		return nil, nil
+	}
+	sug.SuggestedSlug = db.SanitizeSlug(sug.SuggestedSlug)
+	if sug.SuggestedIcon == "" {
+		sug.SuggestedIcon = "✨"
+	}
+	return &sug, nil
 }

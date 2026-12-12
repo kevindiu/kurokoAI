@@ -80,10 +80,16 @@ export function AppCanvas({
     onTopicUpdated();
   };
 
-  const handleRollback = async (ver: number) => {
+  const handleRollback = async (ver: number, restoreDB = false) => {
+    if (
+      restoreDB &&
+      !confirm(`Restore v${ver} AND overwrite this topic's PostgreSQL data with its v${ver} backup?`)
+    ) {
+      return;
+    }
     setRollingBack(ver);
     try {
-      await api.rollbackTopicApp(topic.id, ver);
+      await api.rollbackTopicApp(topic.id, ver, restoreDB);
       setLocalReload((n) => n + 1);
       onTopicUpdated();
       setView("app");
@@ -224,14 +230,26 @@ export function AppCanvas({
                   <p className="text-xs text-slate-500 mt-1">{v.changelog}</p>
                 </div>
                 {v.status === "ready" && v.version !== topic.app_version && (
-                  <Button
-                    variant="outline"
-                    size="sm"
-                    disabled={rollingBack === v.version}
-                    onClick={() => handleRollback(v.version)}
-                  >
-                    <RotateCcw className="h-3.5 w-3.5" /> Restore
-                  </Button>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      disabled={rollingBack === v.version}
+                      onClick={() => handleRollback(v.version, false)}
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" /> Code Only
+                    </Button>
+                    {v.has_db_backup && (
+                      <Button
+                        variant="secondary"
+                        size="sm"
+                        disabled={rollingBack === v.version}
+                        onClick={() => handleRollback(v.version, true)}
+                      >
+                        <Database className="h-3.5 w-3.5" /> + DB Backup
+                      </Button>
+                    )}
+                  </div>
                 )}
               </div>
             ))}

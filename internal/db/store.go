@@ -216,6 +216,7 @@ func (s *Store) LoadRuntimeSettings(ctx context.Context, bootstrap *config.Confi
 	if err := json.Unmarshal(raw, &stored); err != nil {
 		return defaults, err
 	}
+	stored = s.decryptSettings(stored)
 	if len(stored.Providers) == 0 {
 		stored.Providers = defaults.Providers
 	}
@@ -226,7 +227,11 @@ func (s *Store) LoadRuntimeSettings(ctx context.Context, bootstrap *config.Confi
 }
 
 func (s *Store) SaveRuntimeSettings(ctx context.Context, settings config.RuntimeSettings) error {
-	raw, err := json.Marshal(settings)
+	encrypted, err := s.encryptSettings(settings)
+	if err != nil {
+		return err
+	}
+	raw, err := json.Marshal(encrypted)
 	if err != nil {
 		return err
 	}
@@ -447,6 +452,39 @@ func (s *Store) MergeTopics(ctx context.Context, sourceID, targetID uuid.UUID) e
 		return err
 	}
 	return tx.Commit(ctx)
+}
+
+// SplitTopic creates a new Topic Space and moves messages starting from fromMessageID (inclusive)
+// from sourceTopicID into the new topic.
+func (s *Store) SplitTopic(ctx context.Context, sourceTopicID, fromMessageID uuid.UUID, title, slug, icon, summary string) (*Topic, error) {
+	if title == "" {
+		title = "Split Topic"
+	}
+	newTopic, err := s.CreateTopic(ctx, title, slug, icon, summary)
+	if err != nil {
+		return nil, err
+	}
+
+	tx, err := s.pool.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback(ctx)
+
+	_, err = tx.Exec(ctx, `
+		UPDATE messages
+		SET topic_id = $1
+		WHERE topic_id = $2
+		  AND created_at >= (SELECT created_at FROM messages WHERE id = $3 AND topic_id = $2)
+	`, newTopic.ID, sourceTopicID, fromMessageID)
+	if err != nil {
+		return nil, err
+	}
+	_, _ = tx.Exec(ctx, `UPDATE topics SET updated_at = NOW() WHERE id IN ($1, $2)`, sourceTopicID, newTopic.ID)
+	if err := tx.Commit(ctx); err != nil {
+		return nil, err
+	}
+	return s.GetTopicByID(ctx, newTopic.ID)
 }
 
 func (s *Store) SaveTopicEmbedding(ctx context.Context, topicID uuid.UUID, vec []float32) error {

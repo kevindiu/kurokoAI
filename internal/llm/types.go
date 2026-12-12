@@ -15,13 +15,21 @@ const (
 	RoleEmbedding Role = "embedding"
 )
 
+// Attachment holds multimodal binary data (e.g., receipt photo, screenshot, PDF) sent with a user message.
+type Attachment struct {
+	Filename string
+	MimeType string
+	Data     []byte
+}
+
 // Message is a provider-agnostic conversation message.
 type Message struct {
-	Role       string     `json:"role"` // system, user, assistant, tool
-	Content    string     `json:"content"`
-	ToolCalls  []ToolCall `json:"tool_calls,omitempty"`
-	ToolCallID string     `json:"tool_call_id,omitempty"`
-	ToolName   string     `json:"tool_name,omitempty"`
+	Role        string       `json:"role"` // system, user, assistant, tool
+	Content     string       `json:"content"`
+	Attachments []Attachment `json:"-"`
+	ToolCalls   []ToolCall   `json:"tool_calls,omitempty"`
+	ToolCallID  string       `json:"tool_call_id,omitempty"`
+	ToolName    string       `json:"tool_name,omitempty"`
 }
 
 // ToolCall represents a model-requested tool invocation.

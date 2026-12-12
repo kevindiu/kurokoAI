@@ -4,17 +4,26 @@ import remarkGfm from "remark-gfm";
 import {
   api,
   type AppProposal,
+  type ApprovalRequest,
+  type DriftSuggestion,
+  type Message,
   type TopicDetail,
+  type TopicFile,
 } from "@/lib/api";
 import { Badge, Button } from "@/components/ui/primitives";
 import { AppCanvas } from "@/components/AppCanvas";
 import {
   AppWindow,
+  Check,
+  GitBranch,
   Loader2,
+  MessageSquare,
   Paperclip,
   Send,
+  ShieldAlert,
   Sparkles,
   Wrench,
+  X,
 } from "lucide-react";
 
 export interface LiveTrace {
@@ -30,12 +39,17 @@ export function WorkspaceView({
   statusText,
   buildStage,
   proposal,
+  approval,
+  drift,
   traces,
   sending,
   developerMode,
   appReloadKey,
   onSendMessage,
   onAcceptProposal,
+  onResolveApproval,
+  onAcceptDrift,
+  onDismissDrift,
   onRefreshDetail,
 }: {
   detail: TopicDetail;
@@ -43,17 +57,24 @@ export function WorkspaceView({
   statusText: string;
   buildStage: string;
   proposal: AppProposal | null;
+  approval: ApprovalRequest | null;
+  drift: DriftSuggestion | null;
   traces: LiveTrace[];
   sending: boolean;
   developerMode: boolean;
   appReloadKey: number;
-  onSendMessage: (msg: string) => void;
+  onSendMessage: (msg: string, fileIds?: string[]) => void;
   onAcceptProposal: (p: AppProposal) => void;
+  onResolveApproval: (approvalId: string, approved: boolean) => void;
+  onAcceptDrift: (d: DriftSuggestion) => void;
+  onDismissDrift: () => void;
   onRefreshDetail: () => void;
 }) {
   const [input, setInput] = useState("");
   const [showAppPane, setShowAppPane] = useState(detail.topic.app_status === "ready");
+  const [mobileTab, setMobileTab] = useState<"chat" | "app">("chat");
   const [uploading, setUploading] = useState(false);
+  const [pendingFiles, setPendingFiles] = useState<TopicFile[]>([]);
   const bottomRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
@@ -64,15 +85,22 @@ export function WorkspaceView({
   }, [detail.topic.app_status, detail.topic.app_version]);
 
   useEffect(() => {
+    setPendingFiles([]);
+    setMobileTab("chat");
+  }, [detail.topic.id]);
+
+  useEffect(() => {
     bottomRef.current?.scrollIntoView({ behavior: "smooth" });
-  }, [detail.messages.length, streamingText, buildStage, proposal]);
+  }, [detail.messages.length, streamingText, buildStage, proposal, approval, drift]);
 
   const handleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!input.trim() || sending) return;
     const msg = input.trim();
+    const fids = pendingFiles.map((f) => f.id);
     setInput("");
-    onSendMessage(msg);
+    setPendingFiles([]);
+    onSendMessage(msg, fids.length > 0 ? fids : undefined);
   };
 
   const handleFileChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -80,7 +108,8 @@ export function WorkspaceView({
     if (!f) return;
     setUploading(true);
     try {
-      await api.uploadFile(detail.topic.id, f);
+      const res = await api.uploadFile(detail.topic.id, f);
+      setPendingFiles((prev) => [...prev, res.file]);
       onRefreshDetail();
     } finally {
       setUploading(false);
@@ -89,17 +118,48 @@ export function WorkspaceView({
   };
 
   const hasApp = detail.topic.app_status === "ready";
-  const visibleMessages = detail.messages.filter(
-    (m) => m.role === "user" || (m.role === "assistant" && m.content.trim() !== "")
-  );
+
+  // Map tool_call_id -> tool output so persisted Developer Mode traces show both args and results
+  const toolResultById = new Map<string, Message>();
+  for (const m of detail.messages) {
+    if (m.role === "tool" && m.tool_call_id) {
+      toolResultById.set(m.tool_call_id, m);
+    }
+  }
 
   return (
-    <div className="flex flex-1 overflow-hidden">
+    <div className="flex flex-1 flex-col lg:flex-row overflow-hidden">
+      {/* Mobile / Narrow Screen Tab Switcher when Topic App is live */}
+      {hasApp && (
+        <div className="flex lg:hidden border-b border-slate-200 bg-white px-3 py-1.5 gap-2">
+          <button
+            onClick={() => setMobileTab("chat")}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold cursor-pointer ${
+              mobileTab === "chat"
+                ? "bg-slate-900 text-white"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <MessageSquare className="h-3.5 w-3.5" /> Chat
+          </button>
+          <button
+            onClick={() => setMobileTab("app")}
+            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold cursor-pointer ${
+              mobileTab === "app"
+                ? "bg-slate-900 text-white"
+                : "text-slate-600 hover:bg-slate-100"
+            }`}
+          >
+            <AppWindow className="h-3.5 w-3.5" /> Live App (/apps/{detail.topic.slug})
+          </button>
+        </div>
+      )}
+
       {/* Left Chat Pane */}
       <div
-        className={`flex flex-col h-full transition-all ${
-          hasApp && showAppPane ? "w-full lg:w-[44%] min-w-[340px]" : "w-full"
-        }`}
+        className={`flex flex-col flex-1 lg:flex-none h-full overflow-hidden transition-all ${
+          hasApp && mobileTab === "app" ? "hidden lg:flex" : "flex"
+        } ${hasApp && showAppPane ? "lg:w-[44%] lg:min-w-[340px]" : "lg:w-full"}`}
       >
         {/* Topic Header */}
         <div className="flex items-center justify-between border-b border-slate-200 bg-white px-5 py-3">
@@ -115,7 +175,7 @@ export function WorkspaceView({
             </div>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="hidden lg:flex items-center gap-2">
             {hasApp && (
               <Button
                 variant={showAppPane ? "default" : "outline"}
@@ -132,7 +192,9 @@ export function WorkspaceView({
         {/* Uploaded Files Strip */}
         {detail.files && detail.files.length > 0 && (
           <div className="flex items-center gap-2 overflow-x-auto border-b border-slate-100 bg-slate-50/70 px-5 py-1.5">
-            <span className="text-[11px] font-medium text-slate-400 uppercase">Files:</span>
+            <span className="text-[11px] font-medium text-slate-400 uppercase shrink-0">
+              Files:
+            </span>
             {detail.files.map((f) => (
               <Badge key={f.id}>{f.filename}</Badge>
             ))}
@@ -141,26 +203,82 @@ export function WorkspaceView({
 
         {/* Messages Stream */}
         <div className="flex-1 overflow-y-auto px-5 py-5 space-y-4">
-          {visibleMessages.map((m) => (
-            <div
-              key={m.id}
-              className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
-            >
-              <div
-                className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
-                  m.role === "user"
-                    ? "bg-slate-900 text-white"
-                    : "bg-white border border-slate-200 text-slate-800 shadow-2xs prose-chat"
-                }`}
-              >
-                {m.role === "user" ? (
-                  <div className="whitespace-pre-wrap">{m.content}</div>
-                ) : (
-                  <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+          {detail.messages.map((m) => {
+            if (m.role === "tool" || m.role === "system") return null;
+
+            const hasText = m.content.trim() !== "";
+            const hasTools = m.role === "assistant" && m.tool_calls && m.tool_calls.length > 0;
+            if (!hasText && !(developerMode && hasTools)) return null;
+
+            return (
+              <div key={m.id} className="space-y-2">
+                {/* Persisted Developer Mode Tool Traces */}
+                {developerMode && hasTools && (
+                  <div className="space-y-1.5">
+                    {m.tool_calls!.map((tc) => {
+                      const res = toolResultById.get(tc.id);
+                      const argsStr =
+                        typeof tc.arguments === "string"
+                          ? tc.arguments
+                          : JSON.stringify(tc.arguments, null, 2);
+                      return (
+                        <details
+                          key={tc.id}
+                          className="rounded-xl border border-slate-200 bg-slate-50/80 px-3 py-2 text-xs text-slate-600"
+                        >
+                          <summary className="flex items-center gap-2 cursor-pointer font-mono font-medium text-slate-700">
+                            <Wrench className="h-3 w-3 text-slate-500" />
+                            <span>{tc.name}</span>
+                            {res && <Badge variant="success">completed</Badge>}
+                          </summary>
+                          <div className="mt-2 space-y-2 border-t border-slate-200 pt-2">
+                            <div>
+                              <div className="text-[10px] uppercase font-semibold text-slate-400">
+                                Arguments
+                              </div>
+                              <pre className="mt-0.5 overflow-x-auto rounded bg-slate-900 p-2 text-[11px] text-slate-100">
+                                {argsStr}
+                              </pre>
+                            </div>
+                            {res && (
+                              <div>
+                                <div className="text-[10px] uppercase font-semibold text-slate-400">
+                                  Result
+                                </div>
+                                <pre className="mt-0.5 max-h-40 overflow-auto rounded bg-white border border-slate-200 p-2 text-[11px] text-slate-700">
+                                  {res.content.slice(0, 1500)}
+                                </pre>
+                              </div>
+                            )}
+                          </div>
+                        </details>
+                      );
+                    })}
+                  </div>
+                )}
+
+                {hasText && (
+                  <div
+                    className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
+                  >
+                    <div
+                      className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm leading-relaxed ${
+                        m.role === "user"
+                          ? "bg-slate-900 text-white"
+                          : "bg-white border border-slate-200 text-slate-800 shadow-2xs prose-chat"
+                      }`}
+                    >
+                      {m.role === "user" ? (
+                        <div className="whitespace-pre-wrap">{m.content}</div>
+                      ) : (
+                        <ReactMarkdown remarkPlugins={[remarkGfm]}>{m.content}</ReactMarkdown>
+                      )}
+                    </div>
+                  </div>
                 )}
               </div>
-            </div>
-          ))}
+            );
+          })}
 
           {/* Developer Mode Live Tool Traces */}
           {developerMode && traces.length > 0 && (
@@ -178,6 +296,55 @@ export function WorkspaceView({
                   <span className="font-mono font-medium">{tr.name}</span>
                 </div>
               ))}
+            </div>
+          )}
+
+          {/* Topic Drift 1-Click Split Banner */}
+          {drift && (
+            <div className="rounded-xl border border-indigo-200 bg-indigo-50/80 px-4 py-3 text-xs text-indigo-950 flex flex-wrap items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <GitBranch className="h-4 w-4 text-indigo-600 shrink-0" />
+                <span>
+                  Sounds like a new topic: <strong>{drift.suggested_icon} {drift.suggested_title}</strong>
+                </span>
+              </div>
+              <div className="flex items-center gap-1.5">
+                <Button size="sm" onClick={() => onAcceptDrift(drift)}>
+                  Move to New Topic
+                </Button>
+                <Button variant="ghost" size="sm" onClick={onDismissDrift}>
+                  Stay Here
+                </Button>
+              </div>
+            </div>
+          )}
+
+          {/* HITL Human-in-the-Loop External Tool Approval Card */}
+          {approval && (
+            <div className="rounded-2xl border border-amber-300 bg-amber-50 p-4 shadow-xs space-y-2.5">
+              <div className="flex items-center gap-2 text-amber-900 font-semibold text-sm">
+                <ShieldAlert className="h-4 w-4 text-amber-600" />
+                Approval Required: <code className="font-mono text-xs">{approval.tool_name}</code>
+              </div>
+              <p className="text-xs text-amber-800">{approval.reason}</p>
+              <pre className="max-h-32 overflow-auto rounded-lg bg-white/90 border border-amber-200 p-2 text-[11px] font-mono text-slate-700">
+                {approval.arguments}
+              </pre>
+              <div className="flex items-center gap-2">
+                <Button
+                  size="sm"
+                  onClick={() => onResolveApproval(approval.approval_id, true)}
+                >
+                  <Check className="h-3.5 w-3.5" /> Approve & Run
+                </Button>
+                <Button
+                  variant="outline"
+                  size="sm"
+                  onClick={() => onResolveApproval(approval.approval_id, false)}
+                >
+                  <X className="h-3.5 w-3.5" /> Deny
+                </Button>
+              </div>
             </div>
           )}
 
@@ -204,7 +371,7 @@ export function WorkspaceView({
           )}
 
           {/* Status indicator */}
-          {sending && !streamingText && !buildStage && statusText && (
+          {sending && !streamingText && !buildStage && !approval && statusText && (
             <div className="flex items-center gap-2 text-xs text-slate-400 pl-1">
               <Loader2 className="h-3.5 w-3.5 animate-spin" /> {statusText}
             </div>
@@ -235,14 +402,34 @@ export function WorkspaceView({
         </div>
 
         {/* Chat Input Bar */}
-        <form
-          onSubmit={handleSubmit}
-          className="border-t border-slate-200 bg-white p-3.5"
-        >
+        <form onSubmit={handleSubmit} className="border-t border-slate-200 bg-white p-3.5 space-y-2">
+          {pendingFiles.length > 0 && (
+            <div className="flex flex-wrap gap-1.5">
+              {pendingFiles.map((f) => (
+                <span
+                  key={f.id}
+                  className="inline-flex items-center gap-1 rounded-full bg-blue-50 border border-blue-200 px-2.5 py-0.5 text-xs text-blue-700"
+                >
+                  {f.filename}
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setPendingFiles((prev) => prev.filter((x) => x.id !== f.id))
+                    }
+                    className="hover:text-blue-900 cursor-pointer"
+                  >
+                    <X className="h-3 w-3" />
+                  </button>
+                </span>
+              ))}
+            </div>
+          )}
+
           <div className="flex items-end gap-2 rounded-xl border border-slate-200 bg-slate-50/50 px-3 py-2 focus-within:border-slate-400 focus-within:bg-white transition-colors">
             <input
               ref={fileInputRef}
               type="file"
+              accept="image/*,application/pdf,.csv,.json,.txt,.md"
               className="hidden"
               onChange={handleFileChange}
             />
@@ -252,7 +439,7 @@ export function WorkspaceView({
               size="icon"
               disabled={uploading}
               onClick={() => fileInputRef.current?.click()}
-              title="Attach CSV, JSON, Markdown, or text file"
+              title="Attach image (receipt/screenshot), PDF, CSV, JSON, or text"
             >
               {uploading ? (
                 <Loader2 className="h-4 w-4 animate-spin" />
@@ -272,8 +459,8 @@ export function WorkspaceView({
               }}
               placeholder={
                 hasApp
-                  ? "Chat, ask about your app data, or request new features..."
-                  : "Continue the conversation or ask to build a Web App..."
+                  ? "Chat, ask about your app data, attach receipts/PDFs, or request features..."
+                  : "Continue the conversation, attach images/PDFs, or ask to build a Web App..."
               }
               className="flex-1 max-h-36 resize-none bg-transparent text-sm text-slate-900 placeholder:text-slate-400 focus:outline-none py-1.5"
             />
@@ -288,9 +475,13 @@ export function WorkspaceView({
         </form>
       </div>
 
-      {/* Right Live Topic Web App Canvas */}
-      {hasApp && showAppPane && (
-        <div className="hidden lg:block flex-1 h-full overflow-hidden">
+      {/* Right Live Topic Web App Canvas (Desktop Split-View + Mobile Tab) */}
+      {hasApp && (
+        <div
+          className={`flex-1 h-full overflow-hidden ${
+            mobileTab === "app" ? "block" : "hidden"
+          } ${showAppPane ? "lg:block" : "lg:hidden"}`}
+        >
           <AppCanvas
             topic={detail.topic}
             versions={detail.versions}

@@ -16,6 +16,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/google/uuid"
@@ -89,6 +90,7 @@ func (s *Server) registerRoutes() {
 
 	// 4. Protected Harness API & AG-UI Stream
 	s.mux.Handle("POST /api/ag-ui/chat", s.requireAuth(http.HandlerFunc(s.handleAGUIChat)))
+	s.mux.Handle("POST /api/ag-ui/approve", s.requireAuth(http.HandlerFunc(s.handleAGUIApprove)))
 
 	s.mux.Handle("GET /api/topics", s.requireAuth(http.HandlerFunc(s.handleListTopics)))
 	s.mux.Handle("POST /api/topics", s.requireAuth(http.HandlerFunc(s.handleCreateTopic)))
@@ -96,6 +98,7 @@ func (s *Server) registerRoutes() {
 	s.mux.Handle("PATCH /api/topics/{id}", s.requireAuth(http.HandlerFunc(s.handleUpdateTopic)))
 	s.mux.Handle("DELETE /api/topics/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteTopic)))
 	s.mux.Handle("POST /api/topics/{id}/merge", s.requireAuth(http.HandlerFunc(s.handleMergeTopic)))
+	s.mux.Handle("POST /api/topics/{id}/split", s.requireAuth(http.HandlerFunc(s.handleSplitTopic)))
 	s.mux.Handle("POST /api/topics/{id}/files", s.requireAuth(http.HandlerFunc(s.handleUploadTopicFile)))
 	s.mux.Handle("POST /api/topics/{id}/app/build", s.requireAuth(http.HandlerFunc(s.handleBuildTopicApp)))
 	s.mux.Handle("POST /api/topics/{id}/app/rollback", s.requireAuth(http.HandlerFunc(s.handleRollbackTopicApp)))
@@ -139,6 +142,13 @@ func (s *Server) signToken(val string) string {
 
 func (s *Server) requireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		// Reject mutating API calls missing the Shell client header (CSRF + same-origin sub-path guard)
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if r.Header.Get("X-Kuroko-Client") != "shell" {
+				writeJSON(w, http.StatusForbidden, map[string]any{"error": "missing shell client header"})
+				return
+			}
+		}
 		if !s.isAuthenticated(r) {
 			writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "authentication required"})
 			return
@@ -222,9 +232,16 @@ func (s *Server) handleAGUIChat(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusOK)
 	flusher.Flush()
 
+	var emitMu sync.Mutex
+	closed := false
 	emit := func(ev harness.AGUIEvent) {
 		raw, err := json.Marshal(ev)
 		if err != nil {
+			return
+		}
+		emitMu.Lock()
+		defer emitMu.Unlock()
+		if closed {
 			return
 		}
 		_, _ = fmt.Fprintf(w, "event: %s\ndata: %s\n\n", ev.Type, raw)
@@ -238,6 +255,22 @@ func (s *Server) handleAGUIChat(w http.ResponseWriter, r *http.Request) {
 			Payload: map[string]string{"message": err.Error()},
 		})
 	}
+	emitMu.Lock()
+	closed = true
+	emitMu.Unlock()
+}
+
+func (s *Server) handleAGUIApprove(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ApprovalID string `json:"approval_id"`
+		Approved   bool   `json:"approved"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.ApprovalID == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "approval_id required"})
+		return
+	}
+	resolved := s.harness.ResolveApproval(body.ApprovalID, body.Approved)
+	writeJSON(w, http.StatusOK, map[string]any{"resolved": resolved})
 }
 
 // --- Topics CRUD & App Actions ---
@@ -291,6 +324,17 @@ func (s *Server) handleGetTopic(w http.ResponseWriter, r *http.Request) {
 	}
 	messages, _ := s.store.ListMessages(r.Context(), id, 200)
 	versions, _ := s.store.ListAppVersions(r.Context(), id)
+	type versionView struct {
+		db.AppVersion
+		HasDBBackup bool `json:"has_db_backup"`
+	}
+	verViews := make([]versionView, len(versions))
+	for i, v := range versions {
+		verViews[i] = versionView{
+			AppVersion:  v,
+			HasDBBackup: s.builder.HasDBBackup(t.Slug, v.Version),
+		}
+	}
 	files, _ := s.store.ListTopicFiles(r.Context(), id)
 	var tables []db.TableSchema
 	if t.AppDBName != "" {
@@ -299,7 +343,7 @@ func (s *Server) handleGetTopic(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{
 		"topic":    t,
 		"messages": messages,
-		"versions": versions,
+		"versions": verViews,
 		"files":    files,
 		"tables":   tables,
 	})
@@ -386,6 +430,36 @@ func (s *Server) handleMergeTopic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"merged": true})
+}
+
+func (s *Server) handleSplitTopic(w http.ResponseWriter, r *http.Request) {
+	sourceID, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid source topic id"})
+		return
+	}
+	var body struct {
+		FromMessageID string `json:"from_message_id"`
+		Title         string `json:"title"`
+		Slug          string `json:"slug"`
+		Icon          string `json:"icon"`
+		Summary       string `json:"summary"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	msgID, err := uuid.Parse(body.FromMessageID)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "valid from_message_id required"})
+		return
+	}
+	newTopic, err := s.store.SplitTopic(r.Context(), sourceID, msgID, body.Title, body.Slug, body.Icon, body.Summary)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"topic": newTopic})
 }
 
 func (s *Server) handleUploadTopicFile(w http.ResponseWriter, r *http.Request) {
@@ -496,13 +570,14 @@ func (s *Server) handleRollbackTopicApp(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	var body struct {
-		Version int `json:"version"`
+		Version   int  `json:"version"`
+		RestoreDB bool `json:"restore_db"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Version <= 0 {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "valid version required"})
 		return
 	}
-	if err := s.builder.RollbackApp(r.Context(), t, body.Version); err != nil {
+	if err := s.builder.RollbackApp(r.Context(), t, body.Version, body.RestoreDB); err != nil {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
