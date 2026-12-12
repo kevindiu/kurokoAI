@@ -37,6 +37,7 @@ type App struct {
 	socketPath         string
 	basePath           string
 	databaseURL        string
+	blobDir            string
 	appToken           string
 	appSlug            string
 	harnessInternalURL string
@@ -58,6 +59,7 @@ func New(cfg Config) (*App, error) {
 		socketPath:         os.Getenv("APP_SOCKET"),
 		basePath:           basePath,
 		databaseURL:        os.Getenv("APP_DATABASE_URL"),
+		blobDir:            os.Getenv("APP_BLOB_DIR"),
 		appToken:           os.Getenv("APP_TOKEN"),
 		appSlug:            os.Getenv("APP_SLUG"),
 		harnessInternalURL: strings.TrimRight(os.Getenv("HARNESS_INTERNAL_URL"), "/"),
@@ -106,6 +108,8 @@ func New(cfg Config) (*App, error) {
 		}
 		_ = json.NewEncoder(w).Encode(data)
 	})
+
+	a.registerBlobRoute()
 
 	return a, nil
 }

@@ -228,3 +228,28 @@ type AuditLog struct {
 	IP        string     `json:"ip"`
 	CreatedAt time.Time  `json:"created_at"`
 }
+
+// TopicSubscription links events published by one Topic Space to an action in another Topic Space.
+type TopicSubscription struct {
+	ID              uuid.UUID `json:"id"`
+	SourceTopicID   uuid.UUID `json:"source_topic_id"`
+	SourceTopicSlug string    `json:"source_topic_slug,omitempty"`
+	EventType       string    `json:"event_type"` // e.g. "expense.added" or "*"
+	TargetTopicID   uuid.UUID `json:"target_topic_id"`
+	TargetTopicSlug string    `json:"target_topic_slug,omitempty"`
+	TargetAction    string    `json:"target_action"`  // app_webhook, agent_prompt
+	TargetPayload   string    `json:"target_payload"` // route like /_events or instruction prompt
+	Enabled         bool      `json:"enabled"`
+	DeliveryCount   int64     `json:"delivery_count"`
+	CreatedAt       time.Time `json:"created_at"`
+}
+
+// TopicEvent records an event emitted onto the cross-topic Event Bus.
+type TopicEvent struct {
+	ID             uuid.UUID       `json:"id"`
+	SourceTopicID  uuid.UUID       `json:"source_topic_id"`
+	EventType      string          `json:"event_type"`
+	Payload        json.RawMessage `json:"payload"`
+	DeliveredCount int             `json:"delivered_count"`
+	CreatedAt      time.Time       `json:"created_at"`
+}

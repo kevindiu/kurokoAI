@@ -80,6 +80,7 @@ func New(
 	}
 	s.registerRoutes()
 	s.registerPlatformRoutes()
+	s.registerPaaSRoutes()
 	return s
 }
 
@@ -361,11 +362,12 @@ func (s *Server) handleGetTopic(w http.ResponseWriter, r *http.Request) {
 		tables, _ = s.store.InspectTopicDB(r.Context(), t.AppDBName)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"topic":    t,
-		"messages": messages,
-		"versions": verViews,
-		"files":    files,
-		"tables":   tables,
+		"topic":       t,
+		"messages":    messages,
+		"versions":    verViews,
+		"files":       files,
+		"tables":      tables,
+		"has_preview": s.runtime.HasPreview(t.Slug),
 	})
 }
 
@@ -773,10 +775,27 @@ func (s *Server) handleInternalAppEvent(w http.ResponseWriter, r *http.Request) 
 // --- Sub-Path Topic Web App Proxy (/apps/{slug}/...) ---
 
 func (s *Server) handleTopicAppProxy(w http.ResponseWriter, r *http.Request) {
-	slug := r.PathValue("slug")
+	rawSlug := r.PathValue("slug")
+	isPreview := strings.HasSuffix(rawSlug, "~preview")
+	slug := strings.TrimSuffix(rawSlug, "~preview")
+
 	t, err := s.store.GetTopicBySlug(r.Context(), slug)
 	if err != nil {
 		http.NotFound(w, r)
+		return
+	}
+
+	// Staging preview (/apps/{slug}~preview/) is owner-only
+	if isPreview {
+		if !s.isAuthenticated(r) {
+			http.Error(w, "Sign in to kurokoAI to access staging preview deployments.", http.StatusUnauthorized)
+			return
+		}
+		if !s.runtime.HasPreview(t.Slug) {
+			http.NotFound(w, r)
+			return
+		}
+		s.runtime.ServePreviewSubPath(w, r, t)
 		return
 	}
 

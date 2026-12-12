@@ -278,6 +278,29 @@ func (s *Store) Migrate(ctx context.Context) error {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 	CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
+
+	CREATE TABLE IF NOT EXISTS topic_subscriptions (
+		id UUID PRIMARY KEY,
+		source_topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+		event_type TEXT NOT NULL DEFAULT '*',
+		target_topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+		target_action TEXT NOT NULL DEFAULT 'app_webhook',
+		target_payload TEXT NOT NULL DEFAULT '/_events',
+		enabled BOOLEAN NOT NULL DEFAULT TRUE,
+		delivery_count BIGINT NOT NULL DEFAULT 0,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_topic_subs_source ON topic_subscriptions(source_topic_id, event_type);
+
+	CREATE TABLE IF NOT EXISTS topic_events (
+		id UUID PRIMARY KEY,
+		source_topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+		event_type TEXT NOT NULL,
+		payload JSONB NOT NULL DEFAULT '{}'::jsonb,
+		delivered_count INT NOT NULL DEFAULT 0,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_topic_events_source ON topic_events(source_topic_id, created_at DESC);
 	`, vectorCol, vectorCol)
 
 	_, err := s.pool.Exec(ctx, ddl)

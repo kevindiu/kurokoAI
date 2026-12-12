@@ -168,6 +168,36 @@ func (m *Manager) RepoDir(slug string) string {
 	return filepath.Join(m.AppDir(slug), "repo")
 }
 
+// BlobDir returns the isolated per-topic Object/Blob Storage directory.
+func (m *Manager) BlobDir(slug string) string {
+	return filepath.Join(m.AppDir(slug), "blobs")
+}
+
+// PreviewDir returns the staging preview release directory for /apps/{slug}~preview/.
+func (m *Manager) PreviewDir(slug string) string {
+	return filepath.Join(m.AppDir(slug), "preview")
+}
+
+// HasPreview reports whether a compiled preview deployment currently exists for this topic.
+func (m *Manager) HasPreview(slug string) bool {
+	_, err := os.Stat(filepath.Join(m.PreviewDir(slug), "app.bin"))
+	return err == nil
+}
+
+// SleepAll gracefully stops all currently running Topic App subprocesses to reclaim RAM (scale-to-zero).
+func (m *Manager) SleepAll() int {
+	m.mu.Lock()
+	keys := make([]string, 0, len(m.procs))
+	for k := range m.procs {
+		keys = append(keys, k)
+	}
+	m.mu.Unlock()
+	for _, k := range keys {
+		m.Stop(k)
+	}
+	return len(keys)
+}
+
 // LogFile returns the runtime stdout/stderr log path for a topic subprocess.
 func (m *Manager) LogFile(slug string) string {
 	return filepath.Join(m.AppDir(slug), "runtime.log")
@@ -340,6 +370,8 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 	if memLimit == "" {
 		memLimit = "128MiB"
 	}
+	blobDir := m.BlobDir(topic.Slug)
+	_ = os.MkdirAll(blobDir, 0o755)
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.TempDir(),
@@ -347,6 +379,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		"APP_SOCKET=" + sockPath,
 		"APP_BASE_PATH=/apps/" + topic.Slug,
 		"APP_DATABASE_URL=" + creds.DSN,
+		"APP_BLOB_DIR=" + blobDir,
 		"APP_TOKEN=" + token,
 		"APP_SLUG=" + topic.Slug,
 		"HARNESS_INTERNAL_URL=http://127.0.0.1:" + m.cfg.Port,
@@ -454,6 +487,154 @@ func (m *Manager) Restart(ctx context.Context, topic *db.Topic) error {
 	m.ResetCircuit(topic.Slug)
 	_, err := m.EnsureRunning(ctx, topic)
 	return err
+}
+
+// StopPreview shuts down any running preview subprocess for a topic.
+func (m *Manager) StopPreview(slug string) {
+	m.Stop(slug + "~preview")
+}
+
+// EnsurePreviewRunning wakes the topic's staging preview binary (/apps/{slug}~preview/) over a Unix socket.
+func (m *Manager) EnsurePreviewRunning(ctx context.Context, topic *db.Topic) (string, error) {
+	key := topic.Slug + "~preview"
+	lock := m.slugLock(key)
+	lock.Lock()
+	defer lock.Unlock()
+
+	m.mu.Lock()
+	if p, ok := m.procs[key]; ok {
+		select {
+		case <-p.done:
+			delete(m.procs, key)
+		default:
+			p.lastUsed = time.Now()
+			sock := p.socketPath
+			m.mu.Unlock()
+			return sock, nil
+		}
+	}
+	m.mu.Unlock()
+
+	binPath := filepath.Join(m.PreviewDir(topic.Slug), "app.bin")
+	if _, err := os.Stat(binPath); err != nil {
+		return "", fmt.Errorf("preview binary not found for %q: %w", topic.Slug, err)
+	}
+	creds, err := m.store.ProvisionTopicDB(ctx, topic)
+	if err != nil {
+		return "", fmt.Errorf("provision topic db: %w", err)
+	}
+
+	sockPath := filepath.Join(m.cfg.SocketDir, key+".sock")
+	_ = os.Remove(sockPath)
+	token := newToken()
+	blobDir := m.BlobDir(topic.Slug)
+	_ = os.MkdirAll(blobDir, 0o755)
+
+	memLimit := m.cfg.AppMemLimit
+	if memLimit == "" {
+		memLimit = "128MiB"
+	}
+
+	cmd := exec.Command(binPath)
+	cmd.Dir = filepath.Dir(binPath)
+	env := []string{
+		"PATH=" + os.Getenv("PATH"),
+		"HOME=" + os.TempDir(),
+		"GOMEMLIMIT=" + memLimit,
+		"APP_SOCKET=" + sockPath,
+		"APP_BASE_PATH=/apps/" + key,
+		"APP_DATABASE_URL=" + creds.DSN,
+		"APP_BLOB_DIR=" + blobDir,
+		"APP_TOKEN=" + token,
+		"APP_SLUG=" + topic.Slug,
+		"HARNESS_INTERNAL_URL=http://127.0.0.1:" + m.cfg.Port,
+	}
+	if m.store != nil {
+		if secrets, err := m.store.ListTopicSecrets(ctx, topic.ID, true); err == nil {
+			for _, sec := range secrets {
+				env = append(env, "SECRET_"+sec.Key+"="+sec.Value)
+			}
+		}
+	}
+	cmd.Env = env
+
+	logFile, _ := os.OpenFile(m.LogFile(topic.Slug), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	if logFile != nil {
+		cmd.Stdout = logFile
+		cmd.Stderr = logFile
+	}
+	if err := cmd.Start(); err != nil {
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		return "", err
+	}
+
+	now := time.Now()
+	proc := &managedProc{
+		slug:       key,
+		socketPath: sockPath,
+		token:      token,
+		cmd:        cmd,
+		startedAt:  now,
+		lastUsed:   now,
+		done:       make(chan struct{}),
+	}
+	go func() {
+		_ = cmd.Wait()
+		if logFile != nil {
+			_ = logFile.Close()
+		}
+		close(proc.done)
+		m.mu.Lock()
+		if cur, ok := m.procs[key]; ok && cur == proc {
+			delete(m.procs, key)
+		}
+		m.mu.Unlock()
+	}()
+
+	if err := WaitForSocketHealth(ctx, sockPath, proc.done, 5*time.Second); err != nil {
+		_ = cmd.Process.Kill()
+		return "", err
+	}
+	m.mu.Lock()
+	m.procs[key] = proc
+	m.mu.Unlock()
+	return sockPath, nil
+}
+
+// ServePreviewSubPath reverse-proxies /apps/{slug}~preview/... to the staging preview subprocess with Path-Scoped CSP.
+func (m *Manager) ServePreviewSubPath(w http.ResponseWriter, r *http.Request, topic *db.Topic) {
+	prefix := "/apps/" + topic.Slug + "~preview"
+	if r.URL.Path == prefix {
+		http.Redirect(w, r, prefix+"/", http.StatusTemporaryRedirect)
+		return
+	}
+	sock, err := m.EnsurePreviewRunning(r.Context(), topic)
+	if err != nil {
+		http.Error(w, "Preview unavailable: "+err.Error(), http.StatusBadGateway)
+		return
+	}
+	origin := requestOrigin(r)
+	appOriginPrefix := origin + prefix + "/"
+	csp := fmt.Sprintf(
+		"default-src 'self'; script-src 'self' 'unsafe-inline' 'unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src %s; form-action %s; frame-ancestors 'self'",
+		appOriginPrefix, appOriginPrefix,
+	)
+	targetURL, _ := url.Parse("http://unix")
+	proxy := httputil.NewSingleHostReverseProxy(targetURL)
+	proxy.FlushInterval = -1
+	proxy.Transport = &http.Transport{
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			return (&net.Dialer{Timeout: 3 * time.Second}).DialContext(ctx, "unix", sock)
+		},
+	}
+	proxy.ModifyResponse = func(resp *http.Response) error {
+		resp.Header.Set("Content-Security-Policy", csp)
+		resp.Header.Set("X-Content-Type-Options", "nosniff")
+		return nil
+	}
+	http.StripPrefix(prefix, proxy).ServeHTTP(w, r)
 }
 
 // StopAll terminates all running topic subprocesses on server shutdown.

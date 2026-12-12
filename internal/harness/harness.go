@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -149,8 +150,8 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 	// 3b. Load multimodal attachments (images/PDFs) referenced in this turn
 	attachments := h.loadMultimodalAttachments(ctx, t.ID, req.FileIDs)
 
-	// 4. Assemble dynamic system prompt (topic memory + uploaded files + live App _meta/state)
-	systemPrompt := h.buildSystemPrompt(ctx, t)
+	// 4. Assemble dynamic system prompt (topic memory + uploaded files + live App _meta/state + @topic cross-references)
+	systemPrompt := h.buildSystemPrompt(ctx, t, req.Message)
 	loadedMCPTools := map[string]llm.ToolDef{}
 	tools := h.buildToolDefs(t, loadedMCPTools)
 
@@ -285,7 +286,9 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 	return nil
 }
 
-func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic) string {
+var topicMentionRe = regexp.MustCompile(`@([a-z0-9][a-z0-9-]{1,39})`)
+
+func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic, userMessage string) string {
 	var sb strings.Builder
 	sb.WriteString("You are kurokoAI — a warm, ultra-capable personal AI assistant designed so ANYONE (including non-technical people) can accomplish tasks effortlessly.\n")
 	sb.WriteString("Always respond in the same language the user uses (e.g., Cantonese / Traditional Chinese, English, Japanese, etc.).\n")
@@ -320,6 +323,38 @@ func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic) string {
 		sb.WriteString("\n## Uploaded Files in This Topic\n")
 		for _, f := range files {
 			sb.WriteString(fmt.Sprintf("- %s (%s, %d bytes): %s\n", f.Filename, f.MimeType, f.SizeBytes, f.Summary))
+		}
+	}
+
+	// Inject read-only context from any other Topic Spaces referenced via @<slug> in the user's message
+	if mentions := topicMentionRe.FindAllStringSubmatch(userMessage, 5); len(mentions) > 0 {
+		seen := map[string]bool{t.Slug: true}
+		var crossBuf strings.Builder
+		for _, m := range mentions {
+			slug := m[1]
+			if seen[slug] {
+				continue
+			}
+			seen[slug] = true
+			other, err := h.store.GetTopicBySlug(ctx, slug)
+			if err != nil {
+				continue
+			}
+			crossBuf.WriteString(fmt.Sprintf("### @%s (%s %s)\n- Summary: %s\n", other.Slug, other.Icon, other.Title, other.Summary))
+			if other.AppStatus == "ready" {
+				if meta, err := h.runtime.FetchMetaState(ctx, other); err == nil && meta != "" {
+					crossBuf.WriteString("- Live App State: " + truncatePreview(meta, 1200) + "\n")
+				}
+			}
+			if mems, err := h.store.ListMemories(ctx, other.ID, 5); err == nil && len(mems) > 0 {
+				for _, mem := range mems {
+					crossBuf.WriteString(fmt.Sprintf("- Memory [%s]: %s\n", mem.Kind, truncatePreview(mem.Content, 300)))
+				}
+			}
+		}
+		if crossBuf.Len() > 0 {
+			sb.WriteString("\n## Referenced Other Topic Spaces (@mentions, read-only)\n")
+			sb.WriteString(crossBuf.String())
 		}
 	}
 

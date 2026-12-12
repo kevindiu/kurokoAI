@@ -7,6 +7,7 @@ import {
   type ApprovalRequest,
   type DriftSuggestion,
   type Message,
+  type Topic,
   type TopicDetail,
   type TopicFile,
 } from "@/lib/api";
@@ -35,6 +36,7 @@ export interface LiveTrace {
 
 export function WorkspaceView({
   detail,
+  allTopics,
   streamingText,
   statusText,
   buildStage,
@@ -53,6 +55,7 @@ export function WorkspaceView({
   onRefreshDetail,
 }: {
   detail: TopicDetail;
+  allTopics: Topic[];
   streamingText: string;
   statusText: string;
   buildStage: string;
@@ -479,8 +482,10 @@ export function WorkspaceView({
       >
         <AppCanvas
           topic={detail.topic}
+          allTopics={allTopics}
           versions={detail.versions}
           tables={detail.tables}
+          hasPreview={Boolean(detail.has_preview)}
           developerMode={developerMode}
           reloadKey={appReloadKey}
           onTopicUpdated={onRefreshDetail}

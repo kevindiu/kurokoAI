@@ -148,3 +148,38 @@ func (a *App) Notify(ctx context.Context, title, message string) error {
 	}
 	return nil
 }
+
+// PublishEvent emits an event onto kurokoAI's cross-topic Event Bus so any subscribed Topic Space
+// (e.g. a budget tracker subscribed to a travel app's "expense.added" event) receives it automatically.
+func (a *App) PublishEvent(ctx context.Context, eventType string, payload any) error {
+	if a.harnessInternalURL == "" || a.appSlug == "" {
+		return fmt.Errorf("harness internal event bus unavailable")
+	}
+	body, err := json.Marshal(map[string]any{
+		"slug":       a.appSlug,
+		"event_type": eventType,
+		"payload":    payload,
+	})
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, a.harnessInternalURL+"/internal/event", bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-App-Token", a.appToken)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("event bus status %d: %s", resp.StatusCode, string(raw))
+	}
+	return nil
+}

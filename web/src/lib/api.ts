@@ -72,6 +72,7 @@ export interface TopicDetail {
   versions: AppVersion[];
   files: TopicFile[];
   tables: TableSchema[] | null;
+  has_preview?: boolean;
 }
 
 export interface ProviderConfig {
@@ -182,6 +183,62 @@ export interface AuditLog {
   target: string;
   detail: string;
   ip: string;
+  created_at: string;
+}
+
+export interface FleetAppItem {
+  topic: Topic;
+  runtime: ProcessStats;
+  has_preview: boolean;
+  db_size_bytes: number;
+  blob_count: number;
+  enabled_jobs: number;
+  webhook_triggers: number;
+}
+
+export interface FleetResponse {
+  summary: {
+    total_topics: number;
+    running_apps: number;
+    total_ram_kb: number;
+    total_db_bytes: number;
+    total_enabled_jobs: number;
+    total_webhooks: number;
+    est_cost_30d_usd: number;
+    tokens_30d: number;
+  };
+  apps: FleetAppItem[];
+}
+
+export interface BlobMeta {
+  id: string;
+  filename: string;
+  mime_type: string;
+  size_bytes: number;
+  url: string;
+  created_at: string;
+}
+
+export interface TopicSubscription {
+  id: string;
+  source_topic_id: string;
+  source_topic_slug: string;
+  event_type: string;
+  target_topic_id: string;
+  target_topic_slug: string;
+  target_action: "app_webhook" | "agent_prompt";
+  target_payload: string;
+  enabled: boolean;
+  delivery_count: number;
+  created_at: string;
+}
+
+export interface TopicEvent {
+  id: string;
+  source_topic_id: string;
+  event_type: string;
+  payload: unknown;
+  delivered_count: number;
   created_at: string;
 }
 
@@ -479,6 +536,60 @@ export const api = {
     }),
   listAuditLogs: (limit = 100) =>
     reqJSON<{ logs: AuditLog[] }>(`/api/audit?limit=${limit}`),
+
+  // Fleet Control Plane
+  getFleet: () => reqJSON<FleetResponse>("/api/fleet"),
+  sleepAllFleet: () => reqJSON<{ slept: number }>("/api/fleet/sleep-all", { method: "POST" }),
+
+  // Per-Topic Blob Storage
+  listBlobs: (topicId: string) =>
+    reqJSON<{ blobs: BlobMeta[] }>(`/api/topics/${topicId}/blobs`),
+  deleteBlob: (topicId: string, blobId: string) =>
+    reqJSON(`/api/topics/${topicId}/blobs/${encodeURIComponent(blobId)}`, {
+      method: "DELETE",
+    }),
+
+  // Code IDE & Preview Deployments
+  saveAndBuildSource: (topicId: string, source: string, changelog: string, preview: boolean) =>
+    reqJSON<{ topic: Topic; has_preview: boolean; result: { url: string; version: number } }>(
+      `/api/topics/${topicId}/app/source`,
+      { method: "POST", body: JSON.stringify({ source, changelog, preview }) }
+    ),
+  promotePreview: (topicId: string, changelog?: string) =>
+    reqJSON<{ topic: Topic; has_preview: boolean }>(
+      `/api/topics/${topicId}/app/preview/promote`,
+      { method: "POST", body: JSON.stringify({ changelog: changelog || "" }) }
+    ),
+  discardPreview: (topicId: string) =>
+    reqJSON<{ discarded: boolean }>(`/api/topics/${topicId}/app/preview`, {
+      method: "DELETE",
+    }),
+
+  // Cross-Topic Event Bus
+  listSubscriptions: (topicId: string) =>
+    reqJSON<{ subscriptions: TopicSubscription[] }>(`/api/topics/${topicId}/subscriptions`),
+  createSubscription: (
+    topicId: string,
+    payload: {
+      event_type: string;
+      target_topic_id: string;
+      target_action: "app_webhook" | "agent_prompt";
+      target_payload: string;
+    }
+  ) =>
+    reqJSON<{ subscriptions: TopicSubscription[] }>(`/api/topics/${topicId}/subscriptions`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteSubscription: (topicId: string, subId: string) =>
+    reqJSON(`/api/topics/${topicId}/subscriptions/${subId}`, { method: "DELETE" }),
+  listEvents: (topicId: string) =>
+    reqJSON<{ events: TopicEvent[] }>(`/api/topics/${topicId}/events`),
+  publishEvent: (topicId: string, eventType: string, payload: unknown) =>
+    reqJSON<{ delivered: number }>(`/api/topics/${topicId}/events/publish`, {
+      method: "POST",
+      body: JSON.stringify({ event_type: eventType, payload }),
+    }),
 };
 
 export async function streamAGUIChat(

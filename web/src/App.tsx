@@ -10,9 +10,11 @@ import {
 } from "@/lib/api";
 import { Button, Input, Modal } from "@/components/ui/primitives";
 import { TopicHome } from "@/components/TopicHome";
+import { FleetDashboard } from "@/components/FleetDashboard";
 import { WorkspaceView, type LiveTrace } from "@/components/WorkspaceView";
 import { SettingsModal } from "@/components/SettingsModal";
 import {
+  Activity,
   AppWindow,
   Archive,
   Code2,
@@ -34,6 +36,7 @@ export function App() {
 
   const [topics, setTopics] = useState<Topic[]>([]);
   const [showArchived, setShowArchived] = useState(false);
+  const [activePage, setActivePage] = useState<"home" | "fleet" | "topic">("home");
   const [selectedTopicId, setSelectedTopicId] = useState<string | null>(null);
   const [detail, setDetail] = useState<TopicDetail | null>(null);
 
@@ -144,6 +147,7 @@ export function App() {
                 const t = ev.payload.topic as Topic;
                 activeTopicId = t.id;
                 setSelectedTopicId(t.id);
+                setActivePage("topic");
                 loadTopics();
                 loadDetail(t.id);
                 break;
@@ -345,16 +349,32 @@ export function App() {
           </Button>
         </div>
 
-        <div className="p-2">
+        <div className="p-2 space-y-0.5">
           <button
-            onClick={() => setSelectedTopicId(null)}
+            onClick={() => {
+              setSelectedTopicId(null);
+              setActivePage("home");
+            }}
             className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer ${
-              selectedTopicId === null
+              activePage === "home"
                 ? "bg-slate-100 text-slate-900"
                 : "text-slate-600 hover:bg-slate-50"
             }`}
           >
-            <Home className="h-4 w-4" /> Home & All Spaces
+            <Home className="h-4 w-4" /> Home &amp; All Spaces
+          </button>
+          <button
+            onClick={() => {
+              setSelectedTopicId(null);
+              setActivePage("fleet");
+            }}
+            className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors cursor-pointer ${
+              activePage === "fleet"
+                ? "bg-slate-100 text-slate-900"
+                : "text-slate-600 hover:bg-slate-50"
+            }`}
+          >
+            <Activity className="h-4 w-4" /> Fleet &amp; Cloud
           </button>
         </div>
 
@@ -378,7 +398,10 @@ export function App() {
             return (
               <div
                 key={t.id}
-                onClick={() => setSelectedTopicId(t.id)}
+                onClick={() => {
+                  setSelectedTopicId(t.id);
+                  setActivePage("topic");
+                }}
                 className={`group flex items-center justify-between rounded-lg px-2.5 py-2 text-sm cursor-pointer transition-colors ${
                   active
                     ? "bg-slate-900 text-white"
@@ -493,9 +516,17 @@ export function App() {
           </div>
         )}
 
-        {selectedTopicId && detail ? (
+        {activePage === "fleet" ? (
+          <FleetDashboard
+            onSelectTopic={(id) => {
+              setSelectedTopicId(id);
+              setActivePage("topic");
+            }}
+          />
+        ) : selectedTopicId && detail ? (
           <WorkspaceView
             detail={detail}
+            allTopics={topics}
             streamingText={streamingText}
             statusText={statusText}
             buildStage={buildStage}
@@ -526,7 +557,10 @@ export function App() {
             topics={topics}
             sending={sending}
             onSendOmni={(msg) => runChat(msg)}
-            onSelectTopic={(id) => setSelectedTopicId(id)}
+            onSelectTopic={(id) => {
+              setSelectedTopicId(id);
+              setActivePage("topic");
+            }}
           />
         )}
       </main>

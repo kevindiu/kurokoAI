@@ -659,3 +659,195 @@ func (s *Store) ListAuditLogs(ctx context.Context, topicID *uuid.UUID, limit int
 	}
 	return out, rows.Err()
 }
+
+// --- Fleet Metrics Helpers ---
+
+// DatabaseSizesBytes returns a map of PostgreSQL database name -> size in bytes via pg_database_size.
+func (s *Store) DatabaseSizesBytes(ctx context.Context) map[string]int64 {
+	out := map[string]int64{}
+	rows, err := s.pool.Query(ctx, `SELECT datname, pg_database_size(datname) FROM pg_database WHERE datistemplate = FALSE`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var name string
+		var size int64
+		if rows.Scan(&name, &size) == nil {
+			out[name] = size
+		}
+	}
+	return out
+}
+
+// TopicJobCounts returns map[topic_id]enabled_job_count for the Fleet Dashboard.
+func (s *Store) TopicJobCounts(ctx context.Context) map[uuid.UUID]int {
+	out := map[uuid.UUID]int{}
+	rows, err := s.pool.Query(ctx, `SELECT topic_id, COUNT(*) FROM topic_jobs WHERE enabled = TRUE GROUP BY topic_id`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var n int
+		if rows.Scan(&id, &n) == nil {
+			out[id] = n
+		}
+	}
+	return out
+}
+
+// TopicWebhookTriggerCounts returns map[topic_id]total_webhook_triggers for the Fleet Dashboard.
+func (s *Store) TopicWebhookTriggerCounts(ctx context.Context) map[uuid.UUID]int64 {
+	out := map[uuid.UUID]int64{}
+	rows, err := s.pool.Query(ctx, `SELECT topic_id, COALESCE(SUM(trigger_count), 0) FROM topic_webhooks GROUP BY topic_id`)
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id uuid.UUID
+		var n int64
+		if rows.Scan(&id, &n) == nil {
+			out[id] = n
+		}
+	}
+	return out
+}
+
+// --- Cross-Topic Event Bus ---
+
+func (s *Store) CreateSubscription(ctx context.Context, sub *TopicSubscription) error {
+	if sub.ID == uuid.Nil {
+		sub.ID = uuid.New()
+	}
+	if sub.EventType == "" {
+		sub.EventType = "*"
+	}
+	if sub.TargetAction == "" {
+		sub.TargetAction = "app_webhook"
+	}
+	if sub.TargetPayload == "" {
+		sub.TargetPayload = "/_events"
+	}
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO topic_subscriptions (id, source_topic_id, event_type, target_topic_id, target_action, target_payload, enabled)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+		RETURNING created_at
+	`, sub.ID, sub.SourceTopicID, sub.EventType, sub.TargetTopicID, sub.TargetAction, sub.TargetPayload, sub.Enabled).Scan(&sub.CreatedAt)
+}
+
+func (s *Store) ListSubscriptionsForTopic(ctx context.Context, topicID uuid.UUID) ([]TopicSubscription, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT s.id, s.source_topic_id, src.slug, s.event_type, s.target_topic_id, tgt.slug,
+		       s.target_action, s.target_payload, s.enabled, s.delivery_count, s.created_at
+		FROM topic_subscriptions s
+		JOIN topics src ON src.id = s.source_topic_id
+		JOIN topics tgt ON tgt.id = s.target_topic_id
+		WHERE s.source_topic_id = $1 OR s.target_topic_id = $1
+		ORDER BY s.created_at DESC
+	`, topicID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TopicSubscription
+	for rows.Next() {
+		var sub TopicSubscription
+		if err := rows.Scan(
+			&sub.ID, &sub.SourceTopicID, &sub.SourceTopicSlug, &sub.EventType,
+			&sub.TargetTopicID, &sub.TargetTopicSlug, &sub.TargetAction,
+			&sub.TargetPayload, &sub.Enabled, &sub.DeliveryCount, &sub.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, sub)
+	}
+	if out == nil {
+		out = []TopicSubscription{}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) MatchingSubscriptions(ctx context.Context, sourceTopicID uuid.UUID, eventType string) ([]TopicSubscription, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT s.id, s.source_topic_id, src.slug, s.event_type, s.target_topic_id, tgt.slug,
+		       s.target_action, s.target_payload, s.enabled, s.delivery_count, s.created_at
+		FROM topic_subscriptions s
+		JOIN topics src ON src.id = s.source_topic_id
+		JOIN topics tgt ON tgt.id = s.target_topic_id
+		WHERE s.source_topic_id = $1 AND s.enabled = TRUE AND (s.event_type = '*' OR s.event_type = $2)
+	`, sourceTopicID, eventType)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TopicSubscription
+	for rows.Next() {
+		var sub TopicSubscription
+		if err := rows.Scan(
+			&sub.ID, &sub.SourceTopicID, &sub.SourceTopicSlug, &sub.EventType,
+			&sub.TargetTopicID, &sub.TargetTopicSlug, &sub.TargetAction,
+			&sub.TargetPayload, &sub.Enabled, &sub.DeliveryCount, &sub.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		out = append(out, sub)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) IncrementSubscriptionDelivery(ctx context.Context, subID uuid.UUID) {
+	_, _ = s.pool.Exec(ctx, `UPDATE topic_subscriptions SET delivery_count = delivery_count + 1 WHERE id = $1`, subID)
+}
+
+func (s *Store) DeleteSubscription(ctx context.Context, id uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM topic_subscriptions WHERE id = $1`, id)
+	return err
+}
+
+func (s *Store) RecordTopicEvent(ctx context.Context, sourceTopicID uuid.UUID, eventType string, payload json.RawMessage, delivered int) (*TopicEvent, error) {
+	if len(payload) == 0 {
+		payload = json.RawMessage(`{}`)
+	}
+	ev := &TopicEvent{
+		ID:             uuid.New(),
+		SourceTopicID:  sourceTopicID,
+		EventType:      eventType,
+		Payload:        payload,
+		DeliveredCount: delivered,
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO topic_events (id, source_topic_id, event_type, payload, delivered_count)
+		VALUES ($1, $2, $3, $4::jsonb, $5)
+		RETURNING created_at
+	`, ev.ID, ev.SourceTopicID, ev.EventType, ev.Payload, ev.DeliveredCount).Scan(&ev.CreatedAt)
+	return ev, err
+}
+
+func (s *Store) ListTopicEvents(ctx context.Context, topicID uuid.UUID, limit int) ([]TopicEvent, error) {
+	if limit <= 0 {
+		limit = 30
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, source_topic_id, event_type, payload, delivered_count, created_at
+		FROM topic_events WHERE source_topic_id = $1 ORDER BY created_at DESC LIMIT $2
+	`, topicID, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TopicEvent
+	for rows.Next() {
+		var ev TopicEvent
+		if err := rows.Scan(&ev.ID, &ev.SourceTopicID, &ev.EventType, &ev.Payload, &ev.DeliveredCount, &ev.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, ev)
+	}
+	if out == nil {
+		out = []TopicEvent{}
+	}
+	return out, rows.Err()
+}

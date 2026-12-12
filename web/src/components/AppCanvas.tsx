@@ -9,36 +9,61 @@ import {
   SecretsWebhooksPanel,
 } from "@/components/TopicOpsPanel";
 import {
+  BlobsPanel,
+  CodeIDEPanel,
+  EventBusPanel,
+} from "@/components/TopicPaaSPanels";
+import {
   Check,
   Clock,
   Code2,
   Copy,
   Database,
   ExternalLink,
+  FlaskConical,
+  FolderArchive,
   GitBranch,
   Globe,
   History,
   KeyRound,
   Lock,
+  Radio,
   RefreshCw,
+  Rocket,
   RotateCcw,
   Terminal,
+  Trash2,
 } from "lucide-react";
 
-type PanelTab = "app" | "jobs" | "history" | "db" | "git" | "logs" | "secrets" | "code";
+type PanelTab =
+  | "app"
+  | "preview"
+  | "jobs"
+  | "history"
+  | "db"
+  | "blobs"
+  | "events"
+  | "git"
+  | "logs"
+  | "secrets"
+  | "code";
 
 export function AppCanvas({
   topic,
+  allTopics,
   versions,
   tables,
+  hasPreview,
   developerMode,
   reloadKey,
   onTopicUpdated,
   onFixError,
 }: {
   topic: Topic;
+  allTopics: Topic[];
   versions: AppVersion[];
   tables: TableSchema[] | null;
+  hasPreview: boolean;
   developerMode: boolean;
   reloadKey: number;
   onTopicUpdated: () => void;
@@ -48,14 +73,15 @@ export function AppCanvas({
   const [view, setView] = useState<PanelTab>(hasApp ? "app" : "jobs");
   const [localReload, setLocalReload] = useState(0);
   const [copied, setCopied] = useState(false);
-  const [sourceCode, setSourceCode] = useState("");
   const [rollingBack, setRollingBack] = useState<number | null>(null);
+  const [previewBusy, setPreviewBusy] = useState(false);
 
   useEffect(() => {
     setView(topic.app_status === "ready" ? "app" : "jobs");
   }, [topic.id, topic.app_status]);
 
   const appPath = `/apps/${topic.slug}/`;
+  const previewPath = `/apps/${topic.slug}~preview/`;
   const shareURL =
     topic.app_visibility === "shared" && topic.share_token
       ? `${window.location.origin}${appPath}?share=${topic.share_token}`
@@ -77,14 +103,28 @@ export function AppCanvas({
     return () => window.removeEventListener("message", handler);
   }, [topic.slug, onFixError]);
 
-  useEffect(() => {
-    if (view === "code" && topic.app_status === "ready") {
-      api
-        .getAppSource(topic.id)
-        .then((r) => setSourceCode(r.source))
-        .catch(() => setSourceCode("// Source unavailable"));
+  const handlePromotePreview = async () => {
+    setPreviewBusy(true);
+    try {
+      await api.promotePreview(topic.id);
+      setLocalReload((n) => n + 1);
+      onTopicUpdated();
+      setView("app");
+    } finally {
+      setPreviewBusy(false);
     }
-  }, [view, topic.id, topic.app_version, topic.app_status]);
+  };
+
+  const handleDiscardPreview = async () => {
+    setPreviewBusy(true);
+    try {
+      await api.discardPreview(topic.id);
+      onTopicUpdated();
+      if (view === "preview") setView(hasApp ? "app" : "jobs");
+    } finally {
+      setPreviewBusy(false);
+    }
+  };
 
   const handleCopyURL = () => {
     navigator.clipboard.writeText(shareURL);
@@ -194,18 +234,50 @@ export function AppCanvas({
         )}
       </div>
 
+      {/* Staging Preview Ready Banner */}
+      {hasPreview && (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-indigo-50 border-b border-indigo-200 px-4 py-2 text-xs text-indigo-950">
+          <div className="flex items-center gap-2">
+            <FlaskConical className="h-3.5 w-3.5 text-indigo-600" />
+            <span>
+              Staging Preview live at <code className="font-mono font-semibold">{previewPath}</code>
+            </span>
+          </div>
+          <div className="flex items-center gap-1.5">
+            <Button variant="outline" size="sm" onClick={() => setView("preview")}>
+              View Preview
+            </Button>
+            <Button size="sm" disabled={previewBusy} onClick={handlePromotePreview}>
+              <Rocket className="h-3.5 w-3.5" /> Promote to Production
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon"
+              disabled={previewBusy}
+              onClick={handleDiscardPreview}
+              title="Discard preview"
+            >
+              <Trash2 className="h-3.5 w-3.5 text-red-500" />
+            </Button>
+          </div>
+        </div>
+      )}
+
       {/* Sub-tabs */}
       <div className="flex items-center gap-1 overflow-x-auto border-b border-slate-200 px-3 py-1.5 bg-white text-xs">
-        {hasApp && tabBtn("app", "App Preview")}
+        {hasApp && tabBtn("app", "App")}
+        {hasPreview && tabBtn("preview", "Preview", <FlaskConical className="h-3 w-3" />)}
         {tabBtn("jobs", "Schedules", <Clock className="h-3 w-3" />)}
         {hasApp && tabBtn("db", `Data (${tables?.length || 0})`, <Database className="h-3 w-3" />)}
+        {hasApp && tabBtn("blobs", "Blobs", <FolderArchive className="h-3 w-3" />)}
+        {tabBtn("events", "Event Bus", <Radio className="h-3 w-3" />)}
         {hasApp && tabBtn("history", `Versions (${versions.length})`, <History className="h-3 w-3" />)}
         {developerMode && (
           <>
             {hasApp && tabBtn("git", "Git Diff", <GitBranch className="h-3 w-3" />)}
             {hasApp && tabBtn("logs", "Logs", <Terminal className="h-3 w-3" />)}
             {tabBtn("secrets", "Secrets & Hooks", <KeyRound className="h-3 w-3" />)}
-            {hasApp && tabBtn("code", "Source", <Code2 className="h-3 w-3" />)}
+            {hasApp && tabBtn("code", "Code IDE", <Code2 className="h-3 w-3" />)}
           </>
         )}
       </div>
@@ -217,6 +289,15 @@ export function AppCanvas({
             key={`${topic.slug}-${topic.app_version}-${reloadKey}-${localReload}`}
             src={appPath}
             title={topic.title}
+            className="h-full w-full border-0 bg-slate-50"
+          />
+        )}
+
+        {view === "preview" && hasPreview && (
+          <iframe
+            key={`${topic.slug}-preview-${reloadKey}-${localReload}`}
+            src={previewPath}
+            title={`${topic.title} (Preview)`}
             className="h-full w-full border-0 bg-slate-50"
           />
         )}
@@ -271,6 +352,10 @@ export function AppCanvas({
           <SQLPlaygroundPanel topic={topic} tables={tables} developerMode={developerMode} />
         )}
 
+        {view === "blobs" && <BlobsPanel topic={topic} />}
+
+        {view === "events" && <EventBusPanel topic={topic} allTopics={allTopics} />}
+
         {view === "git" && <GitPanel topic={topic} />}
 
         {view === "logs" && <RuntimeLogsPanel topic={topic} />}
@@ -278,9 +363,14 @@ export function AppCanvas({
         {view === "secrets" && <SecretsWebhooksPanel topic={topic} />}
 
         {view === "code" && (
-          <pre className="h-full overflow-auto bg-slate-950 p-4 text-xs text-slate-100 font-mono">
-            {sourceCode}
-          </pre>
+          <CodeIDEPanel
+            topic={topic}
+            onDeployed={(isPreview) => {
+              setLocalReload((n) => n + 1);
+              onTopicUpdated();
+              setView(isPreview ? "preview" : "app");
+            }}
+          />
         )}
       </div>
     </div>

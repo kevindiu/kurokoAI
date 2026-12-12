@@ -287,6 +287,111 @@ func (b *Builder) ReadCurrentSource(slug string) (string, error) {
 	return string(raw), nil
 }
 
+// BuildFromSource verifies (AST -> go vet -> offline go build -> live smoke test) user-edited Go code
+// directly from the Developer Mode Code IDE, deploying either to Staging Preview (/apps/{slug}~preview/)
+// or directly to Production (/apps/{slug}/).
+func (b *Builder) BuildFromSource(ctx context.Context, topic *db.Topic, goCode, changelog string, previewOnly bool) (*BuildResult, error) {
+	if err := validateGoAST(goCode); err != nil {
+		return nil, err
+	}
+	creds, err := b.store.ProvisionTopicDB(ctx, topic)
+	if err != nil {
+		return nil, fmt.Errorf("provision topic database: %w", err)
+	}
+
+	appRoot := b.runtime.AppDir(topic.Slug)
+	nextVersion := topic.AppVersion + 1
+
+	var targetDir string
+	if previewOnly {
+		b.runtime.StopPreview(topic.Slug)
+		targetDir = b.runtime.PreviewDir(topic.Slug)
+		_ = os.RemoveAll(targetDir)
+	} else {
+		if topic.AppVersion > 0 {
+			b.snapshotTopicDB(ctx, topic, filepath.Join(appRoot, "releases", fmt.Sprintf("v%d", topic.AppVersion), "db_backup.sql"))
+		}
+		targetDir = filepath.Join(appRoot, "releases", fmt.Sprintf("v%d", nextVersion))
+	}
+
+	srcDir := filepath.Join(targetDir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		return nil, err
+	}
+	if err := b.writeAppGoMod(srcDir); err != nil {
+		return nil, err
+	}
+	if err := os.WriteFile(filepath.Join(srcDir, "main.go"), []byte(goCode), 0o644); err != nil {
+		return nil, err
+	}
+
+	binPath := filepath.Join(targetDir, "app.bin")
+	if out, err := b.compileApp(ctx, srcDir, binPath); err != nil {
+		return nil, fmt.Errorf("%w\n%s", err, out)
+	}
+	if out, err := b.smokeTestApp(ctx, topic, creds, binPath); err != nil {
+		return nil, fmt.Errorf("smoke test failed: %w\n%s", err, out)
+	}
+
+	if previewOnly {
+		if _, err := b.runtime.EnsurePreviewRunning(ctx, topic); err != nil {
+			return nil, err
+		}
+		return &BuildResult{
+			Version:   topic.AppVersion,
+			URL:       "/apps/" + topic.Slug + "~preview/",
+			Changelog: "Preview deployment ready",
+		}, nil
+	}
+
+	if err := swapCurrentRelease(appRoot, fmt.Sprintf("releases/v%d", nextVersion)); err != nil {
+		return nil, err
+	}
+	if changelog == "" {
+		changelog = "Manual edit from Code IDE"
+	}
+	goModBytes, _ := os.ReadFile(filepath.Join(srcDir, "go.mod"))
+	_, _ = gitrepo.CommitRelease(ctx, b.runtime.RepoDir(topic.Slug), nextVersion, changelog, map[string][]byte{
+		"main.go": []byte(goCode),
+		"go.mod":  goModBytes,
+	})
+	_, _ = b.store.RecordAppVersion(ctx, topic.ID, nextVersion, changelog, "Verified & deployed from Code IDE", "ready")
+	_ = b.store.UpdateTopicAppState(ctx, topic.ID, "ready", nextVersion)
+	topic.AppStatus = "ready"
+	topic.AppVersion = nextVersion
+	_ = b.runtime.Restart(ctx, topic)
+
+	return &BuildResult{
+		Version:   nextVersion,
+		URL:       "/apps/" + topic.Slug + "/",
+		Changelog: changelog,
+	}, nil
+}
+
+// PromotePreview promotes a verified staging preview (/apps/{slug}~preview/) to live production (/apps/{slug}/).
+func (b *Builder) PromotePreview(ctx context.Context, topic *db.Topic, changelog string) (*BuildResult, error) {
+	previewSrc := filepath.Join(b.runtime.PreviewDir(topic.Slug), "src", "main.go")
+	raw, err := os.ReadFile(previewSrc)
+	if err != nil {
+		return nil, fmt.Errorf("no preview deployment found to promote: %w", err)
+	}
+	if changelog == "" {
+		changelog = "Promoted from preview deployment"
+	}
+	res, err := b.BuildFromSource(ctx, topic, string(raw), changelog, false)
+	if err != nil {
+		return nil, err
+	}
+	b.DiscardPreview(topic.Slug)
+	return res, nil
+}
+
+// DiscardPreview stops and deletes a topic's staging preview deployment.
+func (b *Builder) DiscardPreview(slug string) {
+	b.runtime.StopPreview(slug)
+	_ = os.RemoveAll(b.runtime.PreviewDir(slug))
+}
+
 func (b *Builder) writeAppGoMod(srcDir string) error {
 	parentGoMod, err := os.ReadFile(filepath.Join(b.cfg.RepoRoot, "go.mod"))
 	if err != nil {
@@ -548,6 +653,8 @@ You write single-file, production-grade Go web apps (package main) that solve a 
    - **Offline Interactive Charts**: Load <script src="/assets/chart.umd.min.js"></script> (Chart.js v4, bundled locally) via app.RenderPageWithHead(...) whenever visualizing budgets, trends, analytics, or progress!
    - **Built-In AI Helper**: Call text, err := app.AskAI(r.Context(), "system prompt", "user prompt") whenever an app feature benefits from in-app AI (e.g., auto-categorizing an expense, summarizing notes, generating suggestions) — zero API keys needed!
    - **Proactive Push Alerts**: Call app.Notify(r.Context(), "Alert Title", "Message") to send proactive notifications to the user's Telegram / Discord / Slack / ntfy channels!
+   - **Per-Topic Blob / Object Storage**: Store uploaded images, receipts, or PDFs via meta, err := app.PutBlob(filename, mimeType, data) and serve them directly at app.BlobURL(meta.ID) (/_blobs/{id} is auto-registered!).
+   - **Cross-Topic Event Bus**: Emit events via app.PublishEvent(r.Context(), "expense.added", payload) so other subscribed Topic Apps automatically react!
    - **Topic Secrets**: Read user-configured external API keys via app.Secret("MY_API_KEY").
    - **Cron / Webhook Hooks**: When building apps that support scheduled tasks or external webhooks (e.g. iOS Shortcuts), expose clean POST /_cron or POST /_webhook routes that accept JSON and emit NOTIFY app_updated.
 `
