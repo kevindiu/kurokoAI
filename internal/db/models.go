@@ -53,7 +53,34 @@ type TopicMemory struct {
 	TopicID   uuid.UUID `json:"topic_id"`
 	Kind      string    `json:"kind"` // summary, fact, app_event
 	Content   string    `json:"content"`
+	Pinned    bool      `json:"pinned"`
 	CreatedAt time.Time `json:"created_at"`
+}
+
+// GlobalMemory stores cross-topic personal preferences, profile facts, and standing rules
+// injected into every Topic Space automatically.
+type GlobalMemory struct {
+	ID        uuid.UUID `json:"id"`
+	Category  string    `json:"category"` // preference, profile, workflow, constraint
+	Content   string    `json:"content"`
+	Pinned    bool      `json:"pinned"`
+	CreatedAt time.Time `json:"created_at"`
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// Skill defines a reusable Slash Command (/slug) with prompt template and optional system instructions.
+type Skill struct {
+	ID             uuid.UUID `json:"id"`
+	Slug           string    `json:"slug"`
+	Name           string    `json:"name"`
+	Description    string    `json:"description"`
+	Icon           string    `json:"icon"`
+	PromptTemplate string    `json:"prompt_template"` // supports {{input}} placeholder
+	SystemPrompt   string    `json:"system_prompt"`
+	AllowedTools   []string  `json:"allowed_tools"`
+	Enabled        bool      `json:"enabled"`
+	CreatedAt      time.Time `json:"created_at"`
+	UpdatedAt      time.Time `json:"updated_at"`
 }
 
 // AppVersion records each generated release of a Topic's Go Web App.

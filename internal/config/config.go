@@ -107,21 +107,32 @@ type ProviderConfig struct {
 	Enabled      bool   `json:"enabled"`
 }
 
-// RoutingConfig maps harness roles to specific providers and models.
-type RoutingConfig struct {
-	ChatProvider      string `json:"chat_provider"`
-	ChatModel         string `json:"chat_model"`
-	FastProvider      string `json:"fast_provider"`
-	FastModel         string `json:"fast_model"`
-	BuilderProvider   string `json:"builder_provider"`
-	BuilderModel      string `json:"builder_model"`
-	EmbeddingProvider string `json:"embedding_provider"`
-	EmbeddingModel    string `json:"embedding_model"`
+// FallbackRoute defines one backup provider/model pair tried automatically when the primary model fails.
+type FallbackRoute struct {
+	Provider string `json:"provider"`
+	Model    string `json:"model"`
 }
 
-// HarnessParams configures the core Agent ReAct execution loop, context budgeting, and MCP/HITL behavior.
+// RoutingConfig maps harness roles to specific providers and models, plus resilience & prompt-caching controls.
+type RoutingConfig struct {
+	ChatProvider      string          `json:"chat_provider"`
+	ChatModel         string          `json:"chat_model"`
+	FastProvider      string          `json:"fast_provider"`
+	FastModel         string          `json:"fast_model"`
+	BuilderProvider   string          `json:"builder_provider"`
+	BuilderModel      string          `json:"builder_model"`
+	EmbeddingProvider string          `json:"embedding_provider"`
+	EmbeddingModel    string          `json:"embedding_model"`
+	Fallbacks         []FallbackRoute `json:"fallbacks,omitempty"`
+	RetryAttempts     int             `json:"retry_attempts"`
+	EnablePromptCache bool            `json:"enable_prompt_cache"`
+}
+
+// HarnessParams configures the core Agent ReAct execution loop, context budgeting, sub-agents, and MCP/HITL behavior.
 type HarnessParams struct {
 	MaxToolSteps             int      `json:"max_tool_steps"`
+	MaxSubAgents             int      `json:"max_sub_agents"`
+	SubAgentMaxSteps         int      `json:"sub_agent_max_steps"`
 	CompactionTriggerRatio   float64  `json:"compaction_trigger_ratio"`
 	CompactionKeepRecentMsgs int      `json:"compaction_keep_recent_msgs"`
 	HistoryFetchLimit        int      `json:"history_fetch_limit"`
@@ -192,6 +203,8 @@ type RuntimeSettings struct {
 func DefaultHarnessParams() HarnessParams {
 	return HarnessParams{
 		MaxToolSteps:             8,
+		MaxSubAgents:             4,
+		SubAgentMaxSteps:         5,
 		CompactionTriggerRatio:   0.75,
 		CompactionKeepRecentMsgs: 10,
 		HistoryFetchLimit:        80,
@@ -276,6 +289,21 @@ func (s *RuntimeSettings) Normalize(cfg *Config) {
 		s.Harness.MaxToolSteps = dh.MaxToolSteps
 	} else if s.Harness.MaxToolSteps > 32 {
 		s.Harness.MaxToolSteps = 32
+	}
+	if s.Harness.MaxSubAgents <= 0 {
+		s.Harness.MaxSubAgents = dh.MaxSubAgents
+	} else if s.Harness.MaxSubAgents > 8 {
+		s.Harness.MaxSubAgents = 8
+	}
+	if s.Harness.SubAgentMaxSteps <= 0 {
+		s.Harness.SubAgentMaxSteps = dh.SubAgentMaxSteps
+	} else if s.Harness.SubAgentMaxSteps > 12 {
+		s.Harness.SubAgentMaxSteps = 12
+	}
+	if s.Routing.RetryAttempts < 0 {
+		s.Routing.RetryAttempts = 0
+	} else if s.Routing.RetryAttempts > 5 {
+		s.Routing.RetryAttempts = 5
 	}
 	if s.Harness.CompactionTriggerRatio <= 0 || s.Harness.CompactionTriggerRatio > 1 {
 		s.Harness.CompactionTriggerRatio = dh.CompactionTriggerRatio
@@ -469,6 +497,8 @@ func DefaultRuntimeSettings(cfg *Config) RuntimeSettings {
 			BuilderModel:      activeModel,
 			EmbeddingProvider: embProvider,
 			EmbeddingModel:    embModel,
+			RetryAttempts:     2,
+			EnablePromptCache: true,
 		},
 		ContextBudgetTokens: 64000,
 		AutoProposeApps:     true,

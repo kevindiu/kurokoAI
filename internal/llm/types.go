@@ -55,17 +55,20 @@ type Request struct {
 	MaxTokens   int
 	Temperature *float64
 	JSONMode    bool
+	EnableCache bool
 }
 
 // StreamEvent is emitted incrementally while streaming a model response.
 type StreamEvent struct {
-	TextDelta string
-	Done      bool
+	TextDelta      string
+	ReasoningDelta string
+	Done           bool
 }
 
 // Response is the final assembled result of a generation call.
 type Response struct {
 	Text             string
+	Reasoning        string
 	ToolCalls        []ToolCall
 	PromptTokens     int64
 	CompletionTokens int64

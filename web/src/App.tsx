@@ -1,16 +1,17 @@
-import { Suspense, lazy, useCallback, useEffect, useState } from "react";
+import { Suspense, lazy, useCallback, useEffect, useRef, useState } from "react";
 import {
   api,
   streamAGUIChat,
   type AppProposal,
   type ApprovalRequest,
   type DriftSuggestion,
+  type Skill,
   type Topic,
   type TopicDetail,
 } from "@/lib/api";
 import { Button, Input, Modal } from "@/components/ui/primitives";
 import { TopicHome } from "@/components/TopicHome";
-import { WorkspaceView, type LiveTrace } from "@/components/WorkspaceView";
+import { WorkspaceView, type LiveTrace, type SubAgentRun } from "@/components/WorkspaceView";
 
 const FleetDashboard = lazy(() =>
   import("@/components/FleetDashboard").then((m) => ({ default: m.FleetDashboard }))
@@ -47,13 +48,17 @@ export function App() {
 
   const [sending, setSending] = useState(false);
   const [streamingText, setStreamingText] = useState("");
+  const [streamingReasoning, setStreamingReasoning] = useState("");
   const [statusText, setStatusText] = useState("");
   const [buildStage, setBuildStage] = useState("");
   const [proposal, setProposal] = useState<AppProposal | null>(null);
   const [approval, setApproval] = useState<ApprovalRequest | null>(null);
   const [drift, setDrift] = useState<DriftSuggestion | null>(null);
   const [traces, setTraces] = useState<LiveTrace[]>([]);
+  const [subagents, setSubagents] = useState<SubAgentRun[]>([]);
+  const [skills, setSkills] = useState<Skill[]>([]);
   const [appReloadKey, setAppReloadKey] = useState(0);
+  const abortRef = useRef<AbortController | null>(null);
 
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [developerMode, setDeveloperMode] = useState(false);
@@ -81,6 +86,15 @@ export function App() {
     }
   }, []);
 
+  const loadSkills = useCallback(async () => {
+    try {
+      const res = await api.listSkills(true);
+      setSkills(res.skills || []);
+    } catch {
+      // ignore if unauthenticated
+    }
+  }, []);
+
   useEffect(() => {
     api
       .authStatus()
@@ -89,6 +103,7 @@ export function App() {
         setAuthChecked(true);
         if (res.authenticated) {
           loadTopics();
+          loadSkills();
           api
             .getSettings()
             .then((s) => setDeveloperMode(s.settings.developer_mode))
@@ -96,7 +111,7 @@ export function App() {
         }
       })
       .catch(() => setAuthChecked(true));
-  }, [loadTopics]);
+  }, [loadTopics, loadSkills]);
 
   useEffect(() => {
     if (authenticated && authChecked) {
@@ -129,23 +144,45 @@ export function App() {
     }
   };
 
+  const handleStopGenerating = useCallback(() => {
+    abortRef.current?.abort();
+    abortRef.current = null;
+  }, []);
+
   const runChat = useCallback(
-    async (message: string, topicId?: string, fileIds?: string[]) => {
+    async (
+      message: string,
+      topicId?: string,
+      fileIds?: string[],
+      opts?: { regenerate?: boolean; editMessageId?: string }
+    ) => {
+      abortRef.current?.abort();
+      const controller = new AbortController();
+      abortRef.current = controller;
+
       setSending(true);
       setErrorBanner("");
       setStreamingText("");
-      setStatusText("Starting...");
+      setStreamingReasoning("");
+      setStatusText(opts?.regenerate ? "Regenerating reply..." : "Starting...");
       setBuildStage("");
       setProposal(null);
       setApproval(null);
       setDrift(null);
       setTraces([]);
+      setSubagents([]);
 
       let activeTopicId = topicId;
 
       try {
         await streamAGUIChat(
-          { topic_id: topicId, message, file_ids: fileIds },
+          {
+            topic_id: topicId,
+            message,
+            file_ids: fileIds,
+            regenerate: opts?.regenerate,
+            edit_message_id: opts?.editMessageId,
+          },
           (ev) => {
             switch (ev.type) {
               case "topic_routed": {
@@ -163,8 +200,38 @@ export function App() {
               case "status":
                 setStatusText(String(ev.payload.text || ""));
                 break;
+              case "reasoning_delta":
+                setStreamingReasoning((prev) => prev + String(ev.payload.delta || ""));
+                break;
               case "text_delta":
                 setStreamingText((prev) => prev + String(ev.payload.delta || ""));
+                break;
+              case "subagent_start":
+                setSubagents((prev) => [
+                  ...prev,
+                  {
+                    id: String(ev.payload.id),
+                    role: String(ev.payload.role || "Sub-Agent"),
+                    prompt: String(ev.payload.prompt || ""),
+                    status: "running",
+                  },
+                ]);
+                break;
+              case "subagent_end":
+                setSubagents((prev) =>
+                  prev.map((sa) =>
+                    sa.id === String(ev.payload.id)
+                      ? {
+                          ...sa,
+                          status: ev.payload.status === "error" ? "error" : "done",
+                          preview: String(ev.payload.preview || ""),
+                          error: String(ev.payload.error || ""),
+                          steps: Number(ev.payload.steps || 0),
+                          duration_ms: Number(ev.payload.duration_ms || 0),
+                        }
+                      : sa
+                  )
+                );
                 break;
               case "tool_start":
                 setTraces((prev) => [
@@ -208,13 +275,20 @@ export function App() {
                 loadTopics();
                 break;
             }
-          }
+          },
+          controller.signal
         );
       } catch (e) {
-        setErrorBanner((e as Error).message);
+        if ((e as Error).name !== "AbortError") {
+          setErrorBanner((e as Error).message);
+        } else if (activeTopicId) {
+          loadDetail(activeTopicId);
+        }
       } finally {
+        abortRef.current = null;
         setSending(false);
         setStreamingText("");
+        setStreamingReasoning("");
         setStatusText("");
         setBuildStage("");
         setApproval(null);
@@ -540,17 +614,25 @@ export function App() {
           <WorkspaceView
             detail={detail}
             allTopics={topics}
+            skills={skills}
             streamingText={streamingText}
+            streamingReasoning={streamingReasoning}
             statusText={statusText}
             buildStage={buildStage}
             proposal={proposal}
             approval={approval}
             drift={drift}
             traces={traces}
+            subagents={subagents}
             sending={sending}
             developerMode={developerMode}
             appReloadKey={appReloadKey}
             onSendMessage={(msg, fileIds) => runChat(msg, detail.topic.id, fileIds)}
+            onStopGenerating={handleStopGenerating}
+            onRegenerate={() => runChat("", detail.topic.id, undefined, { regenerate: true })}
+            onEditMessage={(msgId, newContent) =>
+              runChat(newContent, detail.topic.id, undefined, { editMessageId: msgId })
+            }
             onAcceptProposal={(p) =>
               runChat(
                 `Please build the proposed web app "${p.title}" now. Specification: ${p.spec}`,
@@ -615,7 +697,10 @@ export function App() {
         <Suspense fallback={null}>
           <SettingsModal
             open={settingsOpen}
-            onClose={() => setSettingsOpen(false)}
+            onClose={() => {
+              setSettingsOpen(false);
+              loadSkills();
+            }}
             onSaved={(s) => setDeveloperMode(s.developer_mode)}
           />
         </Suspense>

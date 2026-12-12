@@ -29,7 +29,40 @@ export interface Message {
   content: string;
   tool_calls?: ToolCall[];
   tool_call_id?: string;
+  meta?: { reasoning?: string };
   created_at: string;
+}
+
+export interface TopicMemory {
+  id: string;
+  topic_id: string;
+  kind: string;
+  content: string;
+  pinned: boolean;
+  created_at: string;
+}
+
+export interface GlobalMemory {
+  id?: string;
+  category: "preference" | "profile" | "workflow" | "constraint" | string;
+  content: string;
+  pinned: boolean;
+  created_at?: string;
+  updated_at?: string;
+}
+
+export interface Skill {
+  id?: string;
+  slug: string;
+  name: string;
+  description: string;
+  icon: string;
+  prompt_template: string;
+  system_prompt: string;
+  allowed_tools?: string[];
+  enabled: boolean;
+  created_at?: string;
+  updated_at?: string;
 }
 
 export interface AppVersion {
@@ -85,6 +118,11 @@ export interface ProviderConfig {
   enabled: boolean;
 }
 
+export interface FallbackRoute {
+  provider: string;
+  model: string;
+}
+
 export interface RoutingConfig {
   chat_provider: string;
   chat_model: string;
@@ -94,10 +132,15 @@ export interface RoutingConfig {
   builder_model: string;
   embedding_provider: string;
   embedding_model: string;
+  fallbacks?: FallbackRoute[];
+  retry_attempts?: number;
+  enable_prompt_cache?: boolean;
 }
 
 export interface HarnessParams {
   max_tool_steps: number;
+  max_sub_agents?: number;
+  sub_agent_max_steps?: number;
   compaction_trigger_ratio: number;
   compaction_keep_recent_msgs: number;
   history_fetch_limit: number;
@@ -360,9 +403,12 @@ export interface AGUIEvent {
     | "topic_routed"
     | "topic_drift"
     | "status"
+    | "reasoning_delta"
     | "text_delta"
     | "tool_start"
     | "tool_end"
+    | "subagent_start"
+    | "subagent_end"
     | "approval_required"
     | "app_proposal"
     | "app_build_progress"
@@ -649,10 +695,59 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ event_type: eventType, payload }),
     }),
+
+  // Reusable Slash Commands & Skills
+  listSkills: (enabledOnly = false) =>
+    reqJSON<{ skills: Skill[] }>(`/api/skills${enabledOnly ? "?enabled=true" : ""}`),
+  saveSkill: (skill: Skill) =>
+    reqJSON<{ skill: Skill; skills: Skill[] }>("/api/skills", {
+      method: "POST",
+      body: JSON.stringify(skill),
+    }),
+  deleteSkill: (id: string) => reqJSON(`/api/skills/${id}`, { method: "DELETE" }),
+
+  // Two-Tier Memory System (Global Profile + Per-Topic Inspector)
+  listGlobalMemories: () => reqJSON<{ memories: GlobalMemory[] }>("/api/memories/global"),
+  saveGlobalMemory: (mem: GlobalMemory) =>
+    reqJSON<{ memory: GlobalMemory; memories: GlobalMemory[] }>("/api/memories/global", {
+      method: "POST",
+      body: JSON.stringify(mem),
+    }),
+  deleteGlobalMemory: (id: string) =>
+    reqJSON(`/api/memories/global/${id}`, { method: "DELETE" }),
+
+  listTopicMemories: (topicId: string) =>
+    reqJSON<{ memories: TopicMemory[] }>(`/api/topics/${topicId}/memories`),
+  createTopicMemory: (
+    topicId: string,
+    payload: { kind: string; content: string; pinned?: boolean }
+  ) =>
+    reqJSON<{ memory: TopicMemory; memories: TopicMemory[] }>(
+      `/api/topics/${topicId}/memories`,
+      { method: "POST", body: JSON.stringify(payload) }
+    ),
+  updateTopicMemory: (
+    topicId: string,
+    memId: string,
+    patch: { content?: string; kind?: string; pinned?: boolean }
+  ) =>
+    reqJSON<{ memory: TopicMemory }>(`/api/topics/${topicId}/memories/${memId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteTopicMemory: (topicId: string, memId: string) =>
+    reqJSON(`/api/topics/${topicId}/memories/${memId}`, { method: "DELETE" }),
 };
 
 export async function streamAGUIChat(
-  payload: { topic_id?: string; message: string; file_ids?: string[] },
+  payload: {
+    topic_id?: string;
+    message: string;
+    file_ids?: string[];
+    skill_slug?: string;
+    regenerate?: boolean;
+    edit_message_id?: string;
+  },
   onEvent: (ev: AGUIEvent) => void,
   signal?: AbortSignal
 ): Promise<void> {

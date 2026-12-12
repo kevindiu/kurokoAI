@@ -176,6 +176,18 @@ export function TuningPanel({
             onChange={(n) => setH({ max_tool_steps: n })}
           />
           <NumField
+            label="Max Parallel Sub-Agents"
+            hint="Concurrent spawn_subagents cap (1–8)"
+            value={settings.harness.max_sub_agents ?? 4}
+            onChange={(n) => setH({ max_sub_agents: n })}
+          />
+          <NumField
+            label="Sub-Agent Max Steps"
+            hint="Step ceiling per sub-agent (1–12)"
+            value={settings.harness.sub_agent_max_steps ?? 5}
+            onChange={(n) => setH({ sub_agent_max_steps: n })}
+          />
+          <NumField
             label="Context Budget (Tokens)"
             hint="Compaction ceiling"
             value={settings.context_budget_tokens}

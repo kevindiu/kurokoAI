@@ -26,7 +26,11 @@ const CodeIDEPanel = lazy(() =>
 const EventBusPanel = lazy(() =>
   import("@/components/TopicPaaSPanels").then((m) => ({ default: m.EventBusPanel }))
 );
+const MemoryPanel = lazy(() =>
+  import("@/components/MemoryPanel").then((m) => ({ default: m.MemoryPanel }))
+);
 import {
+  Brain,
   Check,
   Clock,
   Code2,
@@ -52,6 +56,7 @@ type PanelTab =
   | "app"
   | "preview"
   | "jobs"
+  | "memory"
   | "history"
   | "db"
   | "blobs"
@@ -281,6 +286,7 @@ export function AppCanvas({
         {hasApp && tabBtn("app", "App")}
         {hasPreview && tabBtn("preview", "Preview", <FlaskConical className="h-3 w-3" />)}
         {tabBtn("jobs", "Schedules", <Clock className="h-3 w-3" />)}
+        {tabBtn("memory", "Memory", <Brain className="h-3 w-3" />)}
         {hasApp && tabBtn("db", `Data (${tables?.length || 0})`, <Database className="h-3 w-3" />)}
         {hasApp && tabBtn("blobs", "Blobs", <FolderArchive className="h-3 w-3" />)}
         {tabBtn("events", "Event Bus", <Radio className="h-3 w-3" />)}
@@ -323,6 +329,8 @@ export function AppCanvas({
           }
         >
           {view === "jobs" && <TopicJobsPanel topic={topic} />}
+
+          {view === "memory" && <MemoryPanel topic={topic} />}
 
           {view === "history" && (
             <div className="h-full overflow-y-auto p-4 space-y-2.5">

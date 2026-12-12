@@ -2,15 +2,18 @@ import { useEffect, useState } from "react";
 import {
   api,
   type AuditLog,
+  type FallbackRoute,
+  type GlobalMemory,
   type MCPServer,
   type NotificationChannel,
   type ProviderConfig,
   type RuntimeSettings,
+  type Skill,
   type UsageSummary,
 } from "@/lib/api";
 import { Badge, Button, Input, Modal } from "@/components/ui/primitives";
 import { TuningPanel } from "@/components/TuningPanel";
-import { Bell, Check, Loader2, Plus, ShieldCheck, Trash2, Plug } from "lucide-react";
+import { Bell, Brain, Check, Loader2, Pin, Plus, ShieldCheck, Sparkles, Trash2, Plug } from "lucide-react";
 
 export function SettingsModal({
   open,
@@ -22,9 +25,25 @@ export function SettingsModal({
   onSaved?: (s: RuntimeSettings) => void;
 }) {
   const [tab, setTab] = useState<
-    "providers" | "routing" | "tuning" | "mcp" | "notifications" | "usage" | "audit"
+    "providers" | "routing" | "tuning" | "skills" | "memory" | "mcp" | "notifications" | "usage" | "audit"
   >("providers");
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
+  const [skills, setSkills] = useState<Skill[]>([]);
+  const [newSkill, setNewSkill] = useState<Skill>({
+    slug: "",
+    name: "",
+    description: "",
+    icon: "⚡",
+    prompt_template: "{{input}}",
+    system_prompt: "",
+    enabled: true,
+  });
+  const [globalMems, setGlobalMems] = useState<GlobalMemory[]>([]);
+  const [newGlobalMem, setNewGlobalMem] = useState<GlobalMemory>({
+    category: "preference",
+    content: "",
+    pinned: false,
+  });
   const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [channels, setChannels] = useState<NotificationChannel[]>([]);
   const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
@@ -73,6 +92,14 @@ export function SettingsModal({
     api
       .listAuditLogs(100)
       .then((r) => setAuditLogs(r.logs))
+      .catch(() => {});
+    api
+      .listSkills(false)
+      .then((r) => setSkills(r.skills || []))
+      .catch(() => {});
+    api
+      .listGlobalMemories()
+      .then((r) => setGlobalMems(r.memories || []))
       .catch(() => {});
   }, [open]);
 
@@ -191,6 +218,8 @@ export function SettingsModal({
             ["providers", "Providers"],
             ["routing", "Routing"],
             ["tuning", "Tuning"],
+            ["skills", `Skills (${skills.length})`],
+            ["memory", `Memory (${globalMems.length})`],
             ["mcp", `MCP (${mcpTools.length})`],
             ["notifications", `Alerts (${channels.length})`],
             ["usage", "Usage"],
@@ -395,6 +424,124 @@ export function SettingsModal({
                 />
                 Require Human Approval (HITL) before running external MCP tools
               </label>
+              <label className="flex items-center gap-2.5 text-sm text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={settings.routing.enable_prompt_cache ?? true}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      routing: { ...settings.routing, enable_prompt_cache: e.target.checked },
+                    })
+                  }
+                  className="h-4 w-4 rounded accent-slate-900"
+                />
+                Enable Prompt Caching (Anthropic ephemeral cache — saves 50–80% input tokens)
+              </label>
+            </div>
+          </div>
+
+          {/* Resilience: Retries & Fallback Chain */}
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h4 className="text-sm font-semibold text-slate-900">
+                  Fallback Chain &amp; Automatic Retries
+                </h4>
+                <p className="text-xs text-slate-500">
+                  Automatically retry transient 429/5xx errors and seamlessly fail over to backup models.
+                </p>
+              </div>
+              <div className="flex items-center gap-2">
+                <label className="text-xs font-medium text-slate-600">Retries:</label>
+                <Input
+                  type="number"
+                  min={0}
+                  max={5}
+                  className="h-8 w-16 text-xs font-mono"
+                  value={settings.routing.retry_attempts ?? 2}
+                  onChange={(e) =>
+                    setSettings({
+                      ...settings,
+                      routing: {
+                        ...settings.routing,
+                        retry_attempts: Math.max(0, Math.min(5, Number(e.target.value) || 0)),
+                      },
+                    })
+                  }
+                />
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              {(settings.routing.fallbacks || []).map((fb: FallbackRoute, idx: number) => (
+                <div key={idx} className="grid grid-cols-1 sm:grid-cols-12 gap-2 items-center">
+                  <select
+                    className="sm:col-span-5 h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
+                    value={fb.provider}
+                    onChange={(e) => {
+                      const next = [...(settings.routing.fallbacks || [])];
+                      next[idx] = { ...next[idx], provider: e.target.value };
+                      setSettings({
+                        ...settings,
+                        routing: { ...settings.routing, fallbacks: next },
+                      });
+                    }}
+                  >
+                    <option value="">Select backup provider...</option>
+                    {enabledProviders.map((p) => (
+                      <option key={p.id} value={p.id}>
+                        {p.name}
+                      </option>
+                    ))}
+                  </select>
+                  <Input
+                    className="sm:col-span-6 h-9 text-xs"
+                    placeholder="Backup model (blank = provider default)"
+                    value={fb.model}
+                    onChange={(e) => {
+                      const next = [...(settings.routing.fallbacks || [])];
+                      next[idx] = { ...next[idx], model: e.target.value };
+                      setSettings({
+                        ...settings,
+                        routing: { ...settings.routing, fallbacks: next },
+                      });
+                    }}
+                  />
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    className="sm:col-span-1"
+                    onClick={() => {
+                      const next = (settings.routing.fallbacks || []).filter((_, i) => i !== idx);
+                      setSettings({
+                        ...settings,
+                        routing: { ...settings.routing, fallbacks: next },
+                      });
+                    }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-slate-400 hover:text-red-500" />
+                  </Button>
+                </div>
+              ))}
+              <Button
+                variant="outline"
+                size="sm"
+                onClick={() =>
+                  setSettings({
+                    ...settings,
+                    routing: {
+                      ...settings.routing,
+                      fallbacks: [
+                        ...(settings.routing.fallbacks || []),
+                        { provider: enabledProviders[0]?.id || "", model: "" },
+                      ],
+                    },
+                  })
+                }
+              >
+                <Plus className="h-3.5 w-3.5" /> Add Fallback Route
+              </Button>
             </div>
           </div>
         </div>
@@ -787,6 +934,214 @@ export function SettingsModal({
               </div>
             </>
           )}
+        </div>
+      )}
+
+      {tab === "skills" && (
+        <div className="space-y-4">
+          <p className="text-sm text-slate-500">
+            Create reusable Slash Commands (type <code className="font-mono">/slug</code> in any chat) with custom prompt templates (<code className="font-mono">{"{{input}}"}</code>) and system instructions.
+          </p>
+
+          <div className="rounded-xl border border-slate-200 bg-slate-50/70 p-4 space-y-2.5">
+            <div className="text-xs font-semibold uppercase text-slate-500 flex items-center gap-1.5">
+              <Sparkles className="h-3.5 w-3.5 text-indigo-600" /> Add or Update Skill
+            </div>
+            <div className="grid grid-cols-1 sm:grid-cols-6 gap-2">
+              <Input
+                className="sm:col-span-1 text-center"
+                placeholder="⚡"
+                value={newSkill.icon}
+                onChange={(e) => setNewSkill({ ...newSkill, icon: e.target.value })}
+              />
+              <Input
+                className="sm:col-span-2 font-mono text-xs"
+                placeholder="slug (e.g. receipt-scan)"
+                value={newSkill.slug}
+                onChange={(e) => setNewSkill({ ...newSkill, slug: e.target.value })}
+              />
+              <Input
+                className="sm:col-span-3 text-xs"
+                placeholder="Display name"
+                value={newSkill.name}
+                onChange={(e) => setNewSkill({ ...newSkill, name: e.target.value })}
+              />
+            </div>
+            <Input
+              className="text-xs"
+              placeholder="Short description shown in / autocomplete"
+              value={newSkill.description}
+              onChange={(e) => setNewSkill({ ...newSkill, description: e.target.value })}
+            />
+            <textarea
+              rows={2}
+              className="w-full rounded-lg border border-slate-200 bg-white p-2 text-xs font-mono"
+              placeholder="Prompt template — use {{input}} for text typed after /slug"
+              value={newSkill.prompt_template}
+              onChange={(e) => setNewSkill({ ...newSkill, prompt_template: e.target.value })}
+            />
+            <textarea
+              rows={2}
+              className="w-full rounded-lg border border-slate-200 bg-white p-2 text-xs"
+              placeholder="Optional extra system prompt instructions for this skill..."
+              value={newSkill.system_prompt}
+              onChange={(e) => setNewSkill({ ...newSkill, system_prompt: e.target.value })}
+            />
+            <Button
+              size="sm"
+              disabled={!newSkill.slug.trim() && !newSkill.name.trim()}
+              onClick={async () => {
+                const res = await api.saveSkill(newSkill);
+                setSkills(res.skills || []);
+                setNewSkill({
+                  slug: "",
+                  name: "",
+                  description: "",
+                  icon: "⚡",
+                  prompt_template: "{{input}}",
+                  system_prompt: "",
+                  enabled: true,
+                });
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" /> Save Skill
+            </Button>
+          </div>
+
+          <div className="space-y-2">
+            {skills.map((sk) => (
+              <div
+                key={sk.id || sk.slug}
+                className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3.5"
+              >
+                <div className="min-w-0 space-y-1">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span>{sk.icon || "⚡"}</span>
+                    <code className="font-mono text-xs font-semibold text-indigo-700 bg-indigo-50 px-1.5 py-0.5 rounded">
+                      /{sk.slug}
+                    </code>
+                    <span className="text-sm font-semibold text-slate-900">{sk.name}</span>
+                    <Badge variant={sk.enabled ? "success" : "warn"}>
+                      {sk.enabled ? "enabled" : "disabled"}
+                    </Badge>
+                  </div>
+                  {sk.description && <p className="text-xs text-slate-500">{sk.description}</p>}
+                </div>
+                <div className="flex items-center gap-1 shrink-0">
+                  <Button
+                    variant="outline"
+                    size="sm"
+                    onClick={async () => {
+                      const res = await api.saveSkill({ ...sk, enabled: !sk.enabled });
+                      setSkills(res.skills || []);
+                    }}
+                  >
+                    {sk.enabled ? "Disable" : "Enable"}
+                  </Button>
+                  <Button
+                    variant="ghost"
+                    size="icon"
+                    onClick={async () => {
+                      if (!sk.id) return;
+                      await api.deleteSkill(sk.id);
+                      const r = await api.listSkills(false);
+                      setSkills(r.skills || []);
+                    }}
+                  >
+                    <Trash2 className="h-3.5 w-3.5 text-slate-400 hover:text-red-500" />
+                  </Button>
+                </div>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {tab === "memory" && (
+        <div className="space-y-4">
+          <p className="text-sm text-slate-500">
+            Global Profile Memories apply automatically across <strong>every Topic Space</strong> (e.g. your location, preferred language/currency, dietary restrictions, or coding style).
+          </p>
+
+          <div className="flex flex-wrap items-center gap-2 rounded-xl border border-slate-200 bg-slate-50/70 p-3">
+            <select
+              className="h-9 rounded-lg border border-slate-200 bg-white px-2.5 text-xs"
+              value={newGlobalMem.category}
+              onChange={(e) => setNewGlobalMem({ ...newGlobalMem, category: e.target.value })}
+            >
+              <option value="preference">preference</option>
+              <option value="profile">profile</option>
+              <option value="workflow">workflow</option>
+              <option value="constraint">constraint</option>
+            </select>
+            <Input
+              className="flex-1 min-w-[200px]"
+              placeholder="e.g. I live in Hong Kong, prefer Cantonese & HKD, and love clean minimalist UIs"
+              value={newGlobalMem.content}
+              onChange={(e) => setNewGlobalMem({ ...newGlobalMem, content: e.target.value })}
+            />
+            <Button
+              size="sm"
+              disabled={!newGlobalMem.content.trim()}
+              onClick={async () => {
+                const res = await api.saveGlobalMemory(newGlobalMem);
+                setGlobalMems(res.memories || []);
+                setNewGlobalMem({ category: "preference", content: "", pinned: false });
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" /> Add Memory
+            </Button>
+          </div>
+
+          <div className="space-y-2">
+            {globalMems.length === 0 ? (
+              <div className="rounded-xl border border-dashed border-slate-200 p-8 text-center text-xs text-slate-400">
+                <Brain className="h-5 w-5 mx-auto mb-1.5 text-slate-300" />
+                No global profile memories yet.
+              </div>
+            ) : (
+              globalMems.map((m) => (
+                <div
+                  key={m.id}
+                  className="flex items-start justify-between gap-3 rounded-xl border border-slate-200 bg-white p-3"
+                >
+                  <div className="space-y-1 min-w-0">
+                    <div className="flex items-center gap-1.5">
+                      <Badge>{m.category}</Badge>
+                      {m.pinned && <Badge variant="success">Pinned</Badge>}
+                    </div>
+                    <p className="text-xs text-slate-700 whitespace-pre-wrap">{m.content}</p>
+                  </div>
+                  <div className="flex items-center gap-1 shrink-0">
+                    <button
+                      onClick={async () => {
+                        const res = await api.saveGlobalMemory({ ...m, pinned: !m.pinned });
+                        setGlobalMems(res.memories || []);
+                      }}
+                      title={m.pinned ? "Unpin" : "Pin"}
+                      className={`p-1.5 rounded hover:bg-slate-100 cursor-pointer ${
+                        m.pinned ? "text-amber-500" : "text-slate-400"
+                      }`}
+                    >
+                      <Pin className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      onClick={async () => {
+                        if (!m.id) return;
+                        await api.deleteGlobalMemory(m.id);
+                        const r = await api.listGlobalMemories();
+                        setGlobalMems(r.memories || []);
+                      }}
+                      title="Delete"
+                      className="p-1.5 rounded text-slate-400 hover:bg-red-50 hover:text-red-600 cursor-pointer"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
         </div>
       )}
 

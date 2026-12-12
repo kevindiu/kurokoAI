@@ -94,4 +94,42 @@ describe("streamAGUIChat SSE parser", () => {
       /authentication required/
     );
   });
+
+  it("parses reasoning_delta, subagent_start, subagent_end and forwards regenerate/edit flags", async () => {
+    const encoder = new TextEncoder();
+    const sse = [
+      'data: {"type":"reasoning_delta","payload":{"delta":"thinking..."}}\n\n',
+      'data: {"type":"subagent_start","payload":{"id":"a1","role":"Researcher"}}\n\n',
+      'data: {"type":"subagent_end","payload":{"id":"a1","role":"Researcher","status":"done"}}\n\n',
+      'data: {"type":"done","payload":{}}\n\n',
+    ].join("");
+
+    const fetchMock = mock.method(globalThis, "fetch", async () =>
+      new Response(
+        new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(encoder.encode(sse));
+            controller.close();
+          },
+        }),
+        { status: 200, headers: { "Content-Type": "text/event-stream" } }
+      )
+    );
+
+    const events: AGUIEvent[] = [];
+    const ac = new AbortController();
+    await streamAGUIChat(
+      { topic_id: "t1", message: "", regenerate: true },
+      (ev) => events.push(ev),
+      ac.signal
+    );
+
+    assert.equal(events.length, 4);
+    assert.equal(events[0].type, "reasoning_delta");
+    assert.equal(events[1].type, "subagent_start");
+    assert.equal(events[2].type, "subagent_end");
+    const [, init] = fetchMock.mock.calls[0].arguments as [string, RequestInit];
+    assert.equal(init.signal, ac.signal);
+    assert.match(String(init.body), /"regenerate":true/);
+  });
 });

@@ -87,7 +87,11 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req Request, onStream 
 		Messages:  msgs,
 	}
 	if req.System != "" {
-		params.System = []anthropic.TextBlockParam{{Text: req.System}}
+		sysBlock := anthropic.TextBlockParam{Text: req.System}
+		if req.EnableCache {
+			sysBlock.CacheControl = anthropic.NewCacheControlEphemeralParam()
+		}
+		params.System = []anthropic.TextBlockParam{sysBlock}
 	}
 	if req.Temperature != nil {
 		params.Temperature = anthropic.Float(*req.Temperature)
@@ -116,6 +120,9 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req Request, onStream 
 			}
 			tools = append(tools, anthropic.ToolUnionParam{OfTool: &toolParam})
 		}
+		if req.EnableCache && len(tools) > 0 && tools[len(tools)-1].OfTool != nil {
+			tools[len(tools)-1].OfTool.CacheControl = anthropic.NewCacheControlEphemeralParam()
+		}
 		params.Tools = tools
 	}
 
@@ -130,8 +137,15 @@ func (p *AnthropicProvider) Generate(ctx context.Context, req Request, onStream 
 				return nil, fmt.Errorf("anthropic accumulate: %w", err)
 			}
 			if deltaEv, ok := ev.AsAny().(anthropic.ContentBlockDeltaEvent); ok {
-				if textDelta, ok := deltaEv.Delta.AsAny().(anthropic.TextDelta); ok && textDelta.Text != "" {
-					onStream(StreamEvent{TextDelta: textDelta.Text})
+				switch d := deltaEv.Delta.AsAny().(type) {
+				case anthropic.TextDelta:
+					if d.Text != "" {
+						onStream(StreamEvent{TextDelta: d.Text})
+					}
+				case anthropic.ThinkingDelta:
+					if d.Thinking != "" {
+						onStream(StreamEvent{ReasoningDelta: d.Thinking})
+					}
 				}
 			}
 		}
@@ -159,6 +173,8 @@ func extractAnthropicResponse(msg *anthropic.Message) *Response {
 		switch b := block.AsAny().(type) {
 		case anthropic.TextBlock:
 			out.Text += b.Text
+		case anthropic.ThinkingBlock:
+			out.Reasoning += b.Thinking
 		case anthropic.ToolUseBlock:
 			args := b.Input
 			if len(args) == 0 {

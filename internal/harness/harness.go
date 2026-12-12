@@ -28,15 +28,18 @@ import (
 
 // AGUIEvent represents a real-time Agent-User Interaction event streamed over SSE to the Main Shell.
 type AGUIEvent struct {
-	Type    string `json:"type"` // topic_routed, topic_drift, status, text_delta, tool_start, tool_end, approval_required, app_proposal, app_build_progress, app_ready, done, error
+	Type    string `json:"type"` // topic_routed, topic_drift, status, reasoning_delta, text_delta, tool_start, tool_end, subagent_start, subagent_end, approval_required, app_proposal, app_build_progress, app_ready, done, error
 	Payload any    `json:"payload"`
 }
 
 // ChatRequest is sent by the Main Shell to initiate an Omni-Chat or Topic-scoped turn.
 type ChatRequest struct {
-	TopicID *uuid.UUID  `json:"topic_id,omitempty"`
-	Message string      `json:"message"`
-	FileIDs []uuid.UUID `json:"file_ids,omitempty"`
+	TopicID       *uuid.UUID  `json:"topic_id,omitempty"`
+	Message       string      `json:"message"`
+	FileIDs       []uuid.UUID `json:"file_ids,omitempty"`
+	SkillSlug     string      `json:"skill_slug,omitempty"`
+	Regenerate    bool        `json:"regenerate,omitempty"`
+	EditMessageID *uuid.UUID  `json:"edit_message_id,omitempty"`
 }
 
 // Harness orchestrates topic routing, context compaction, multi-step tool execution,
@@ -89,8 +92,45 @@ func (h *Harness) ResolveApproval(approvalID string, approved bool) bool {
 
 // RunTurn executes a full conversational agent turn, streaming AG-UI events via emit.
 func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEvent)) error {
-	if strings.TrimSpace(req.Message) == "" {
+	if !req.Regenerate && strings.TrimSpace(req.Message) == "" {
 		return fmt.Errorf("message cannot be empty")
+	}
+	if (req.Regenerate || req.EditMessageID != nil) && (req.TopicID == nil || *req.TopicID == uuid.Nil) {
+		return fmt.Errorf("topic_id is required for regenerate or edit")
+	}
+
+	// 0. Handle Regenerate / Edit & Re-run before routing & persisting
+	var reusedUserMsg *db.Message
+	if req.Regenerate {
+		prevUser, err := h.store.DeleteMessagesAfterLastUser(ctx, *req.TopicID)
+		if err != nil {
+			return err
+		}
+		reusedUserMsg = prevUser
+		req.Message = prevUser.Content
+	} else if req.EditMessageID != nil {
+		if err := h.store.DeleteMessagesFrom(ctx, *req.TopicID, *req.EditMessageID); err != nil {
+			return err
+		}
+	}
+
+	// 0b. Resolve optional Slash Command / Skill (/slug ...)
+	var activeSkill *db.Skill
+	llmUserMessage := req.Message
+	skillSlug := strings.TrimSpace(req.SkillSlug)
+	skillInput := req.Message
+	if skillSlug == "" {
+		if parsedSlug, rest, ok := ParseSlashCommand(req.Message); ok {
+			skillSlug = parsedSlug
+			skillInput = rest
+		}
+	}
+	if skillSlug != "" {
+		if sk, err := h.store.GetSkillBySlug(ctx, skillSlug); err == nil && sk != nil {
+			activeSkill = sk
+			llmUserMessage = ExpandSkillPrompt(sk, skillInput)
+			emit(AGUIEvent{Type: "status", Payload: map[string]string{"text": fmt.Sprintf("Running skill %s /%s...", sk.Icon, sk.Slug)}})
+		}
 	}
 
 	// 1. Route to existing or newly created Topic Space
@@ -111,14 +151,19 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 		},
 	})
 
-	// 2. Persist user message
-	userMsg := &db.Message{
-		TopicID: t.ID,
-		Role:    "user",
-		Content: req.Message,
-	}
-	if err := h.store.AddMessage(ctx, userMsg); err != nil {
-		return err
+	// 2. Persist user message (unless regenerating the existing last user message)
+	var userMsg *db.Message
+	if reusedUserMsg != nil {
+		userMsg = reusedUserMsg
+	} else {
+		userMsg = &db.Message{
+			TopicID: t.ID,
+			Role:    "user",
+			Content: req.Message,
+		}
+		if err := h.store.AddMessage(ctx, userMsg); err != nil {
+			return err
+		}
 	}
 
 	settings := h.llmRouter.Settings()
@@ -160,17 +205,21 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 	// 3b. Load multimodal attachments (images/PDFs) referenced in this turn
 	attachments := h.loadMultimodalAttachments(ctx, t.ID, req.FileIDs)
 
-	// 4. Assemble dynamic system prompt (topic memory + uploaded files + live App _meta/state + @topic cross-references)
-	systemPrompt := h.buildSystemPrompt(ctx, t, req.Message)
+	// 4. Assemble dynamic system prompt (global profile + topic memory + uploaded files + live App _meta/state + @topic cross-references + active skill)
+	systemPrompt := h.buildSystemPrompt(ctx, t, req.Message, activeSkill)
 	loadedMCPTools := map[string]llm.ToolDef{}
 	tools := h.buildToolDefs(t, loadedMCPTools)
 
 	// Convert persisted history to llm.Messages
 	llmMsgs := make([]llm.Message, 0, len(history))
 	for _, m := range history {
+		content := m.Content
+		if m.ID == userMsg.ID && activeSkill != nil {
+			content = llmUserMessage
+		}
 		lm := llm.Message{
 			Role:       m.Role,
-			Content:    m.Content,
+			Content:    content,
 			ToolCallID: m.ToolCallID,
 		}
 		if m.ID == userMsg.ID && len(attachments) > 0 {
@@ -201,6 +250,9 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 			MaxTokens:   hp.ChatMaxTokens,
 			Temperature: hp.ChatTemperature,
 		}, func(ev llm.StreamEvent) {
+			if ev.ReasoningDelta != "" {
+				emit(AGUIEvent{Type: "reasoning_delta", Payload: map[string]string{"delta": ev.ReasoningDelta}})
+			}
 			if ev.TextDelta != "" {
 				emit(AGUIEvent{Type: "text_delta", Payload: map[string]string{"delta": ev.TextDelta}})
 			}
@@ -209,7 +261,7 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 			return err
 		}
 
-		// Persist assistant message (text and/or tool calls)
+		// Persist assistant message (text, reasoning metadata, and/or tool calls)
 		var dbCalls []db.ToolCall
 		for _, tc := range resp.ToolCalls {
 			dbCalls = append(dbCalls, db.ToolCall{
@@ -218,11 +270,16 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 				Arguments: tc.Arguments,
 			})
 		}
+		var metaRaw json.RawMessage
+		if strings.TrimSpace(resp.Reasoning) != "" {
+			metaRaw, _ = json.Marshal(map[string]string{"reasoning": strings.TrimSpace(resp.Reasoning)})
+		}
 		asstMsg := &db.Message{
 			TopicID:   t.ID,
 			Role:      "assistant",
 			Content:   resp.Text,
 			ToolCalls: dbCalls,
+			Meta:      metaRaw,
 		}
 		_ = h.store.AddMessage(ctx, asstMsg)
 
@@ -303,11 +360,24 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 
 var topicMentionRe = regexp.MustCompile(`@([a-z0-9][a-z0-9-]{1,39})`)
 
-func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic, userMessage string) string {
+func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic, userMessage string, activeSkill *db.Skill) string {
 	var sb strings.Builder
 	sb.WriteString("You are kurokoAI — a warm, ultra-capable personal AI assistant designed so ANYONE (including non-technical people) can accomplish tasks effortlessly.\n")
 	sb.WriteString("Always respond in the same language the user uses (e.g., Cantonese / Traditional Chinese, English, Japanese, etc.).\n")
 	sb.WriteString("Keep explanations clear, friendly, and free of scary technical jargon unless the user asks for technical details.\n\n")
+
+	// Inject Global Profile Memory (cross-topic standing preferences & facts)
+	if gmems, err := h.store.ListGlobalMemories(ctx, 25); err == nil && len(gmems) > 0 {
+		sb.WriteString("## Global User Profile & Standing Preferences\n")
+		for _, m := range gmems {
+			pin := ""
+			if m.Pinned {
+				pin = " [PINNED]"
+			}
+			sb.WriteString(fmt.Sprintf("- [%s]%s %s\n", m.Category, pin, m.Content))
+		}
+		sb.WriteString("\n")
+	}
 
 	sb.WriteString(fmt.Sprintf("## Current Topic Space\n- Title: %s %s\n- Slug: %s\n- Summary: %s\n", t.Icon, t.Title, t.Slug, t.Summary))
 	if t.AppStatus == "ready" {
@@ -334,7 +404,11 @@ func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic, userMessag
 	if mems, err := h.store.ListMemories(ctx, t.ID, memLimit); err == nil && len(mems) > 0 {
 		sb.WriteString("\n## Topic Memory\n")
 		for _, m := range mems {
-			sb.WriteString(fmt.Sprintf("- [%s] %s\n", m.Kind, m.Content))
+			pin := ""
+			if m.Pinned {
+				pin = " [PINNED]"
+			}
+			sb.WriteString(fmt.Sprintf("- [%s]%s %s\n", m.Kind, pin, m.Content))
 		}
 	}
 
@@ -391,6 +465,11 @@ func (h *Harness) buildSystemPrompt(ctx context.Context, t *db.Topic, userMessag
 		sb.WriteString(custom)
 		sb.WriteString("\n")
 	}
+	if activeSkill != nil && strings.TrimSpace(activeSkill.SystemPrompt) != "" {
+		sb.WriteString(fmt.Sprintf("\n## Active Slash Skill (/%s — %s)\n", activeSkill.Slug, activeSkill.Name))
+		sb.WriteString(strings.TrimSpace(activeSkill.SystemPrompt))
+		sb.WriteString("\n")
+	}
 	return sb.String()
 }
 
@@ -431,6 +510,41 @@ func (h *Harness) buildToolDefs(t *db.Topic, loadedMCPTools map[string]llm.ToolD
 					"content": map[string]any{"type": "string", "description": "Concise fact or preference to remember"},
 				},
 				"required": []string{"content"},
+			},
+		},
+		{
+			Name:        "remember_global_fact",
+			Description: "Save a cross-topic personal preference, profile detail, or standing rule (e.g. location, preferred currency/language, dietary needs, coding style) that applies across ALL future Topic Spaces.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"category": map[string]any{"type": "string", "description": "One of: preference, profile, workflow, constraint"},
+					"content":  map[string]any{"type": "string", "description": "Concise cross-topic user fact or preference"},
+					"pinned":   map[string]any{"type": "boolean", "description": "Pin high-priority standing rules so they are always injected first"},
+				},
+				"required": []string{"content"},
+			},
+		},
+		{
+			Name:        "spawn_subagents",
+			Description: "Launch 1-4 isolated read-only sub-agents IN PARALLEL to research multiple angles, fetch/compare sources, or analyze topic DB subsets simultaneously without bloating this chat's context window.",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"tasks": map[string]any{
+						"type":        "array",
+						"description": "Independent parallel tasks to delegate",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"role":   map[string]any{"type": "string", "description": "Short 2-4 word role title (e.g. 'Price Researcher', 'DB Analyst')"},
+								"prompt": map[string]any{"type": "string", "description": "Self-contained instructions and what to report back"},
+							},
+							"required": []string{"role", "prompt"},
+						},
+					},
+				},
+				"required": []string{"tasks"},
 			},
 		},
 		{
@@ -646,6 +760,39 @@ func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall,
 		// Trigger PostgreSQL NOTIFY so open tabs listening on app_updated refresh live
 		_ = h.store.NotifyTopicDB(ctx, t.AppDBName, "app_updated", "chat_tool_update")
 		out, _ := json.Marshal(map[string]any{"status": status, "body": body})
+		return string(out), nil
+
+	case "remember_global_fact":
+		var args struct {
+			Category string `json:"category"`
+			Content  string `json:"content"`
+			Pinned   bool   `json:"pinned"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		mem := &db.GlobalMemory{
+			Category: args.Category,
+			Content:  args.Content,
+			Pinned:   args.Pinned,
+		}
+		if err := h.store.UpsertGlobalMemory(ctx, mem); err != nil {
+			return "", err
+		}
+		return `{"saved": true, "scope": "global"}`, nil
+
+	case "spawn_subagents":
+		var args struct {
+			Tasks []SubAgentTask `json:"tasks"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		if len(args.Tasks) == 0 {
+			return "", fmt.Errorf("tasks array cannot be empty")
+		}
+		results := h.runParallelSubAgents(ctx, t, args.Tasks, emit)
+		out, _ := json.Marshal(map[string]any{"results": results})
 		return string(out), nil
 
 	case "save_memory":

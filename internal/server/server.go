@@ -92,6 +92,7 @@ func New(
 	s.registerRoutes()
 	s.registerPlatformRoutes()
 	s.registerPaaSRoutes()
+	s.registerHarnessFeatureRoutes()
 	return s
 }
 
@@ -326,11 +327,15 @@ func (s *Server) handleAGUIChat(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := s.harness.RunTurn(r.Context(), req, emit); err != nil {
-		slog.Warn("harness turn error", "err", err)
-		emit(harness.AGUIEvent{
-			Type:    "error",
-			Payload: map[string]string{"message": err.Error()},
-		})
+		if errors.Is(err, context.Canceled) {
+			slog.Info("harness turn cancelled by client")
+		} else {
+			slog.Warn("harness turn error", "err", err)
+			emit(harness.AGUIEvent{
+				Type:    "error",
+				Payload: map[string]string{"message": err.Error()},
+			})
+		}
 	}
 	emitMu.Lock()
 	closed = true

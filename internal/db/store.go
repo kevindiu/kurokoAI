@@ -301,10 +301,39 @@ func (s *Store) Migrate(ctx context.Context) error {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 	CREATE INDEX IF NOT EXISTS idx_topic_events_source ON topic_events(source_topic_id, created_at DESC);
+
+	ALTER TABLE topic_memories ADD COLUMN IF NOT EXISTS pinned BOOLEAN NOT NULL DEFAULT FALSE;
+
+	CREATE TABLE IF NOT EXISTS global_memories (
+		id UUID PRIMARY KEY,
+		category TEXT NOT NULL DEFAULT 'preference',
+		content TEXT NOT NULL,
+		pinned BOOLEAN NOT NULL DEFAULT FALSE,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_global_memories_order ON global_memories(pinned DESC, updated_at DESC);
+
+	CREATE TABLE IF NOT EXISTS skills (
+		id UUID PRIMARY KEY,
+		slug TEXT UNIQUE NOT NULL,
+		name TEXT NOT NULL,
+		description TEXT NOT NULL DEFAULT '',
+		icon TEXT NOT NULL DEFAULT '⚡',
+		prompt_template TEXT NOT NULL DEFAULT '{{input}}',
+		system_prompt TEXT NOT NULL DEFAULT '',
+		allowed_tools JSONB NOT NULL DEFAULT '[]'::jsonb,
+		enabled BOOLEAN NOT NULL DEFAULT TRUE,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
 	`, vectorCol, vectorCol)
 
-	_, err := s.pool.Exec(ctx, ddl)
-	return err
+	if _, err := s.pool.Exec(ctx, ddl); err != nil {
+		return err
+	}
+	s.seedDefaultSkills(ctx)
+	return nil
 }
 
 // --- Settings ---
@@ -756,10 +785,10 @@ func (s *Store) ListMemories(ctx context.Context, topicID uuid.UUID, limit int) 
 		limit = 20
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, topic_id, kind, content, created_at
+		SELECT id, topic_id, kind, content, pinned, created_at
 		FROM topic_memories
 		WHERE topic_id = $1
-		ORDER BY created_at DESC
+		ORDER BY pinned DESC, created_at DESC
 		LIMIT $2
 	`, topicID, limit)
 	if err != nil {
@@ -770,10 +799,13 @@ func (s *Store) ListMemories(ctx context.Context, topicID uuid.UUID, limit int) 
 	var out []TopicMemory
 	for rows.Next() {
 		var m TopicMemory
-		if err := rows.Scan(&m.ID, &m.TopicID, &m.Kind, &m.Content, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.TopicID, &m.Kind, &m.Content, &m.Pinned, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)
+	}
+	if out == nil {
+		out = []TopicMemory{}
 	}
 	return out, rows.Err()
 }
