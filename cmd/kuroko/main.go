@@ -16,6 +16,7 @@ import (
 	"github.com/kevindiu/kurokoAI/internal/llm"
 	mcpclient "github.com/kevindiu/kurokoAI/internal/mcp"
 	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
+	"github.com/kevindiu/kurokoAI/internal/scheduler"
 	"github.com/kevindiu/kurokoAI/internal/server"
 	"github.com/kevindiu/kurokoAI/internal/topic"
 )
@@ -45,6 +46,21 @@ func main() {
 	}
 
 	llmRouter := llm.NewRouter(runtimeSettings)
+	llmRouter.SetUsageHook(func(ev llm.UsageEvent) {
+		go func() {
+			_ = store.RecordLLMUsage(context.Background(), db.LLMUsage{
+				TopicID:          ev.TopicID,
+				Provider:         ev.Provider,
+				Model:            ev.Model,
+				Role:             ev.Role,
+				PromptTokens:     ev.PromptTokens,
+				CompletionTokens: ev.CompletionTokens,
+				EstCostUSD:       ev.EstCostUSD,
+				LatencyMs:        ev.LatencyMs,
+			})
+		}()
+	})
+
 	mcpMgr := mcpclient.NewManager()
 	defer mcpMgr.CloseAll()
 
@@ -58,7 +74,17 @@ func main() {
 	topicRouter := topic.NewRouter(store, llmRouter)
 	appBuilder := builder.New(cfg, store, llmRouter, procMgr)
 	agentHarness := harness.New(cfg, store, llmRouter, topicRouter, appBuilder, procMgr, mcpMgr)
-	srv := server.New(cfg, store, llmRouter, agentHarness, appBuilder, procMgr, mcpMgr)
+
+	sched := scheduler.New(store, agentHarness, procMgr)
+	agentHarness.SetJobsChangedHook(func(c context.Context) {
+		_ = sched.Reload(c)
+	})
+	if err := sched.Start(ctx); err != nil {
+		slog.Warn("cron scheduler failed to start", "err", err)
+	}
+	defer sched.Stop()
+
+	srv := server.New(cfg, store, llmRouter, agentHarness, appBuilder, procMgr, mcpMgr, sched)
 
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,

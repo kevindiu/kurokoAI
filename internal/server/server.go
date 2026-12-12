@@ -28,20 +28,22 @@ import (
 	"github.com/kevindiu/kurokoAI/internal/llm"
 	mcpclient "github.com/kevindiu/kurokoAI/internal/mcp"
 	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
+	"github.com/kevindiu/kurokoAI/internal/scheduler"
 	"github.com/kevindiu/kurokoAI/web"
 )
 
 // Server wires together the Main Shell UI, REST API, AG-UI SSE stream,
 // shared /assets/* for generated Topic Apps, and the /apps/{slug}/ reverse proxy.
 type Server struct {
-	cfg       *config.Config
-	store     *db.Store
-	llmRouter *llm.Router
-	harness   *harness.Harness
-	builder   *builder.Builder
-	runtime   *appruntime.Manager
-	mcp       *mcpclient.Manager
-	mux       *http.ServeMux
+	cfg        *config.Config
+	store      *db.Store
+	llmRouter  *llm.Router
+	harness    *harness.Harness
+	builder    *builder.Builder
+	runtime    *appruntime.Manager
+	mcp        *mcpclient.Manager
+	scheduler  *scheduler.Scheduler
+	mux        *http.ServeMux
 	sessionKey []byte
 }
 
@@ -53,6 +55,7 @@ func New(
 	appBuilder *builder.Builder,
 	rt *appruntime.Manager,
 	mcpMgr *mcpclient.Manager,
+	sched *scheduler.Scheduler,
 ) *Server {
 	key := sha256.Sum256([]byte("kuroko-session:" + cfg.Password + ":" + cfg.DatabaseURL))
 	s := &Server{
@@ -63,10 +66,12 @@ func New(
 		builder:    appBuilder,
 		runtime:    rt,
 		mcp:        mcpMgr,
+		scheduler:  sched,
 		mux:        http.NewServeMux(),
 		sessionKey: key[:],
 	}
 	s.registerRoutes()
+	s.registerPlatformRoutes()
 	return s
 }
 

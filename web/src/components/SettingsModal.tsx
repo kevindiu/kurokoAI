@@ -4,6 +4,7 @@ import {
   type MCPServer,
   type ProviderConfig,
   type RuntimeSettings,
+  type UsageSummary,
 } from "@/lib/api";
 import { Badge, Button, Input, Modal } from "@/components/ui/primitives";
 import { Check, Loader2, Plus, Trash2, Plug } from "lucide-react";
@@ -17,8 +18,9 @@ export function SettingsModal({
   onClose: () => void;
   onSaved?: (s: RuntimeSettings) => void;
 }) {
-  const [tab, setTab] = useState<"providers" | "routing" | "mcp">("providers");
+  const [tab, setTab] = useState<"providers" | "routing" | "mcp" | "usage">("providers");
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
+  const [usage, setUsage] = useState<UsageSummary | null>(null);
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<string, { ok: boolean; msg: string }>>({});
@@ -46,6 +48,10 @@ export function SettingsModal({
         setMcpTools(r.tools);
       })
       .catch(console.error);
+    api
+      .getUsage(30)
+      .then((r) => setUsage(r.usage))
+      .catch(() => {});
   }, [open]);
 
   if (!settings) {
@@ -163,6 +169,7 @@ export function SettingsModal({
             ["providers", "AI Providers"],
             ["routing", "Model Routing"],
             ["mcp", `MCP Tools (${mcpTools.length})`],
+            ["usage", "Usage & Cost"],
           ] as const
         ).map(([k, label]) => (
           <button
@@ -459,7 +466,86 @@ export function SettingsModal({
         </div>
       )}
 
-      {tab !== "mcp" && (
+      {tab === "usage" && (
+        <div className="space-y-4">
+          {!usage ? (
+            <p className="text-sm text-slate-400">No usage recorded yet.</p>
+          ) : (
+            <>
+              <div className="grid grid-cols-3 gap-3">
+                <div className="rounded-xl border border-slate-200 p-3.5">
+                  <div className="text-[11px] font-semibold uppercase text-slate-400">
+                    30-Day Est. Cost
+                  </div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">
+                    ${usage.total_est_cost_usd.toFixed(4)}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 p-3.5">
+                  <div className="text-[11px] font-semibold uppercase text-slate-400">
+                    Total Tokens
+                  </div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">
+                    {(
+                      usage.total_prompt_tokens + usage.total_completion_tokens
+                    ).toLocaleString()}
+                  </div>
+                </div>
+                <div className="rounded-xl border border-slate-200 p-3.5">
+                  <div className="text-[11px] font-semibold uppercase text-slate-400">
+                    LLM Calls
+                  </div>
+                  <div className="text-xl font-bold text-slate-900 mt-1">
+                    {usage.total_calls.toLocaleString()}
+                  </div>
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase text-slate-500">By Model</div>
+                {usage.by_model.map((m) => (
+                  <div
+                    key={`${m.provider}-${m.model}`}
+                    className="flex items-center justify-between rounded-lg border border-slate-200 px-3.5 py-2 text-xs"
+                  >
+                    <div>
+                      <span className="font-mono font-semibold text-slate-800">{m.model}</span>
+                      <span className="ml-2 text-slate-400">({m.provider})</span>
+                    </div>
+                    <div className="flex items-center gap-3 font-mono text-slate-600">
+                      <span>{m.calls} calls</span>
+                      <span>{(m.prompt_tokens + m.completion_tokens).toLocaleString()} tok</span>
+                      <span className="font-semibold text-slate-900">
+                        ${m.est_cost_usd.toFixed(4)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+
+              <div className="space-y-2">
+                <div className="text-xs font-semibold uppercase text-slate-500">By Topic</div>
+                {usage.by_topic.map((t) => (
+                  <div
+                    key={t.topic_id || t.topic_title}
+                    className="flex items-center justify-between rounded-lg border border-slate-200 px-3.5 py-2 text-xs"
+                  >
+                    <span className="font-medium text-slate-800">{t.topic_title}</span>
+                    <div className="flex items-center gap-3 font-mono text-slate-600">
+                      <span>{t.calls} calls</span>
+                      <span className="font-semibold text-slate-900">
+                        ${t.est_cost_usd.toFixed(4)}
+                      </span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            </>
+          )}
+        </div>
+      )}
+
+      {(tab === "providers" || tab === "routing") && (
         <div className="mt-6 flex items-center justify-end gap-3 border-t border-slate-200 pt-4">
           {saveMsg && (
             <span className="text-sm text-emerald-600 flex items-center gap-1">

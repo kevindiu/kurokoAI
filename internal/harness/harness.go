@@ -38,14 +38,15 @@ type ChatRequest struct {
 // Harness orchestrates topic routing, context compaction, multi-step tool execution,
 // MCP bridge calls, HITL approval gates, and on-demand Go Topic Web App creation/evolution.
 type Harness struct {
-	cfg         *config.Config
-	store       *db.Store
-	llmRouter   *llm.Router
-	topicRouter *topic.Router
-	builder     *builder.Builder
-	runtime     *appruntime.Manager
-	mcp         *mcpclient.Manager
-	approvals   *ApprovalBroker
+	cfg           *config.Config
+	store         *db.Store
+	llmRouter     *llm.Router
+	topicRouter   *topic.Router
+	builder       *builder.Builder
+	runtime       *appruntime.Manager
+	mcp           *mcpclient.Manager
+	approvals     *ApprovalBroker
+	onJobsChanged func(ctx context.Context)
 }
 
 func New(
@@ -69,6 +70,11 @@ func New(
 	}
 }
 
+// SetJobsChangedHook registers a callback invoked when the AI creates/deletes a scheduled cron job.
+func (h *Harness) SetJobsChangedHook(fn func(ctx context.Context)) {
+	h.onJobsChanged = fn
+}
+
 // ResolveApproval delivers a Human-in-the-Loop approval decision from the UI.
 func (h *Harness) ResolveApproval(approvalID string, approved bool) bool {
 	return h.approvals.Resolve(approvalID, approved)
@@ -87,6 +93,7 @@ func (h *Harness) RunTurn(ctx context.Context, req ChatRequest, emit func(AGUIEv
 		return fmt.Errorf("topic routing failed: %w", err)
 	}
 	t := routed.Topic
+	ctx = llm.WithTopicID(ctx, t.ID)
 	emit(AGUIEvent{
 		Type: "topic_routed",
 		Payload: map[string]any{
@@ -363,6 +370,22 @@ func (h *Harness) buildToolDefs(t *db.Topic, loadedMCPTools map[string]llm.ToolD
 			},
 		},
 		{
+			Name:        "manage_topic_cron",
+			Description: "Create, list, or delete scheduled Cron Jobs for this Topic Space (e.g. daily summaries, periodic checks, or calling a topic app's /_cron endpoint).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"action":      map[string]any{"type": "string", "description": "One of: list, create, delete"},
+					"name":        map[string]any{"type": "string", "description": "Short human-friendly job name (for create)"},
+					"cron_expr":   map[string]any{"type": "string", "description": "Standard 5-field cron expression or descriptor like '0 9 * * *', '0 9 * * 1', '@daily', '@every 1h' (for create)"},
+					"action_type": map[string]any{"type": "string", "description": "agent_prompt (runs AI prompt) or app_webhook (POSTs to topic app route)"},
+					"payload":     map[string]any{"type": "string", "description": "Prompt text (for agent_prompt) or relative app path like /_cron/sync (for app_webhook)"},
+					"job_id":      map[string]any{"type": "string", "description": "Job UUID (for delete)"},
+				},
+				"required": []string{"action"},
+			},
+		},
+		{
 			Name:        "web_fetch",
 			Description: "Fetch the text content of a public HTTP/HTTPS webpage URL.",
 			Parameters: map[string]any{
@@ -561,6 +584,62 @@ func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall,
 		}
 		out, _ := json.Marshal(mem)
 		return string(out), nil
+
+	case "manage_topic_cron":
+		var args struct {
+			Action     string `json:"action"`
+			Name       string `json:"name"`
+			CronExpr   string `json:"cron_expr"`
+			ActionType string `json:"action_type"`
+			Payload    string `json:"payload"`
+			JobID      string `json:"job_id"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		switch strings.ToLower(args.Action) {
+		case "list":
+			jobs, err := h.store.ListTopicJobs(ctx, t.ID)
+			if err != nil {
+				return "", err
+			}
+			out, _ := json.Marshal(map[string]any{"jobs": jobs})
+			return string(out), nil
+		case "create":
+			if args.Name == "" || args.CronExpr == "" || args.Payload == "" {
+				return "", fmt.Errorf("name, cron_expr, and payload are required to create a cron job")
+			}
+			j := &db.TopicJob{
+				TopicID:    t.ID,
+				Name:       args.Name,
+				CronExpr:   args.CronExpr,
+				ActionType: args.ActionType,
+				Payload:    args.Payload,
+				Enabled:    true,
+			}
+			if err := h.store.CreateTopicJob(ctx, j); err != nil {
+				return "", err
+			}
+			if h.onJobsChanged != nil {
+				h.onJobsChanged(ctx)
+			}
+			out, _ := json.Marshal(map[string]any{"created": true, "job": j})
+			return string(out), nil
+		case "delete":
+			jid, err := uuid.Parse(args.JobID)
+			if err != nil {
+				return "", fmt.Errorf("invalid job_id")
+			}
+			if err := h.store.DeleteTopicJob(ctx, jid); err != nil {
+				return "", err
+			}
+			if h.onJobsChanged != nil {
+				h.onJobsChanged(ctx)
+			}
+			return `{"deleted": true}`, nil
+		default:
+			return "", fmt.Errorf("unsupported action %q (use list, create, or delete)", args.Action)
+		}
 
 	case "web_fetch":
 		var args struct {

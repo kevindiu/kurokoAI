@@ -127,6 +127,19 @@ func (a *App) HandleFunc(pattern string, handler func(http.ResponseWriter, *http
 // BasePath returns the sub-path prefix where this app is mounted (e.g. "/apps/tokyo-trip").
 func (a *App) BasePath() string { return a.basePath }
 
+// Secret retrieves a topic-scoped secret configured in the Topic's Secrets Vault
+// (injected by the harness exclusively to this app as SECRET_<KEY>).
+func (a *App) Secret(key string) string {
+	k := strings.ToUpper(strings.TrimSpace(key))
+	if k == "" {
+		return ""
+	}
+	if !strings.HasPrefix(k, "SECRET_") {
+		k = "SECRET_" + k
+	}
+	return os.Getenv(k)
+}
+
 // URL prefixes a relative route with the app's mounted sub-path (e.g. app.URL("/items") -> "/apps/tokyo-trip/items").
 func (a *App) URL(path string) string {
 	if path == "" || path == "/" {

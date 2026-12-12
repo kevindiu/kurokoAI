@@ -113,3 +113,95 @@ type ColumnSchema struct {
 	DataType string `json:"data_type"`
 	Nullable bool   `json:"nullable"`
 }
+
+// TopicJob represents a scheduled cron job scoped to a Topic Space.
+type TopicJob struct {
+	ID         uuid.UUID  `json:"id"`
+	TopicID    uuid.UUID  `json:"topic_id"`
+	Name       string     `json:"name"`
+	CronExpr   string     `json:"cron_expr"`
+	ActionType string     `json:"action_type"` // agent_prompt, app_webhook
+	Payload    string     `json:"payload"`     // prompt text or relative app route (e.g. /_cron/sync)
+	Enabled    bool       `json:"enabled"`
+	LastRunAt  *time.Time `json:"last_run_at,omitempty"`
+	NextRunAt  *time.Time `json:"next_run_at,omitempty"`
+	LastStatus string     `json:"last_status"`
+	CreatedAt  time.Time  `json:"created_at"`
+}
+
+// TopicJobRun records a single execution of a TopicJob.
+type TopicJobRun struct {
+	ID         uuid.UUID  `json:"id"`
+	JobID      uuid.UUID  `json:"job_id"`
+	TopicID    uuid.UUID  `json:"topic_id"`
+	Status     string     `json:"status"` // running, success, error
+	Output     string     `json:"output"`
+	DurationMs int64      `json:"duration_ms"`
+	StartedAt  time.Time  `json:"started_at"`
+	FinishedAt *time.Time `json:"finished_at,omitempty"`
+}
+
+// TopicSecret represents an AES-GCM encrypted env secret scoped to a single Topic App.
+type TopicSecret struct {
+	ID        uuid.UUID `json:"id"`
+	TopicID   uuid.UUID `json:"topic_id"`
+	Key       string    `json:"key"`
+	Value     string    `json:"value,omitempty"` // masked when sent to UI; decrypted when injected into subprocess
+	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// TopicWebhook represents an inbound webhook URL (/hooks/{slug}/{token}) for external triggers.
+type TopicWebhook struct {
+	ID              uuid.UUID  `json:"id"`
+	TopicID         uuid.UUID  `json:"topic_id"`
+	Name            string     `json:"name"`
+	Token           string     `json:"token"`
+	ActionType      string     `json:"action_type"` // agent_prompt, app_webhook
+	TargetPath      string     `json:"target_path"` // relative app route or prompt template
+	Enabled         bool       `json:"enabled"`
+	TriggerCount    int64      `json:"trigger_count"`
+	LastTriggeredAt *time.Time `json:"last_triggered_at,omitempty"`
+	CreatedAt       time.Time  `json:"created_at"`
+}
+
+// LLMUsage records token usage, latency, and estimated cost for every LLM invocation.
+type LLMUsage struct {
+	ID               uuid.UUID  `json:"id"`
+	TopicID          *uuid.UUID `json:"topic_id,omitempty"`
+	Provider         string     `json:"provider"`
+	Model            string     `json:"model"`
+	Role             string     `json:"role"`
+	PromptTokens     int64      `json:"prompt_tokens"`
+	CompletionTokens int64      `json:"completion_tokens"`
+	EstCostUSD       float64    `json:"est_cost_usd"`
+	LatencyMs        int64      `json:"latency_ms"`
+	CreatedAt        time.Time  `json:"created_at"`
+}
+
+// UsageSummary aggregates LLM usage across models/topics.
+type UsageSummary struct {
+	TotalPromptTokens     int64            `json:"total_prompt_tokens"`
+	TotalCompletionTokens int64            `json:"total_completion_tokens"`
+	TotalEstCostUSD       float64          `json:"total_est_cost_usd"`
+	TotalCalls            int64            `json:"total_calls"`
+	ByModel               []ModelUsageRow  `json:"by_model"`
+	ByTopic               []TopicUsageRow  `json:"by_topic"`
+}
+
+type ModelUsageRow struct {
+	Provider         string  `json:"provider"`
+	Model            string  `json:"model"`
+	Calls            int64   `json:"calls"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	EstCostUSD       float64 `json:"est_cost_usd"`
+}
+
+type TopicUsageRow struct {
+	TopicID          string  `json:"topic_id"`
+	TopicTitle       string  `json:"topic_title"`
+	Calls            int64   `json:"calls"`
+	PromptTokens     int64   `json:"prompt_tokens"`
+	CompletionTokens int64   `json:"completion_tokens"`
+	EstCostUSD       float64 `json:"est_cost_usd"`
+}

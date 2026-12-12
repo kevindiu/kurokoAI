@@ -9,9 +9,10 @@ RUN npm run build
 # Stage 2: Single-Container kurokoAI Harness (Go binary + embedded UI + pre-warmed offline Go build cache)
 FROM golang:1.25-bookworm
 
-# Install postgresql-client (pg_dump) for pre-upgrade topic DB snapshots + ca-certificates
+# Install git (embedded per-topic repos), postgresql-client (pg_dump/psql snapshots), and ca-certificates
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates \
+    git \
     postgresql-client \
     && rm -rf /var/lib/apt/lists/*
 

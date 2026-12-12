@@ -18,6 +18,7 @@ import (
 
 	"github.com/kevindiu/kurokoAI/internal/config"
 	"github.com/kevindiu/kurokoAI/internal/db"
+	"github.com/kevindiu/kurokoAI/internal/gitrepo"
 	"github.com/kevindiu/kurokoAI/internal/llm"
 	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
 )
@@ -176,6 +177,18 @@ func (b *Builder) BuildApp(ctx context.Context, topic *db.Topic, spec, changelog
 				changelog = "Updated app features"
 			}
 		}
+
+		// Commit verified release into the topic's embedded Git repository (branch -> ff merge -> tag vN)
+		goModBytes, _ := os.ReadFile(filepath.Join(srcDir, "go.mod"))
+		if hash, gitErr := gitrepo.CommitRelease(ctx, b.runtime.RepoDir(topic.Slug), nextVersion, changelog, map[string][]byte{
+			"main.go": []byte(goCode),
+			"go.mod":  goModBytes,
+		}); gitErr != nil {
+			slog.Warn("non-fatal git commit failed", "slug", topic.Slug, "err", gitErr)
+		} else {
+			buildLog.WriteString(fmt.Sprintf("Committed to embedded git repo (%s, tag v%d).\n", hash[:min(8, len(hash))], nextVersion))
+		}
+
 		buildLog.WriteString(fmt.Sprintf("v%d built and verified successfully on attempt %d.\n", nextVersion, attempt))
 
 		_, _ = b.store.RecordAppVersion(ctx, topic.ID, nextVersion, changelog, buildLog.String(), "ready")
@@ -530,4 +543,10 @@ You write single-file, production-grade Go web apps (package main) that solve a 
 5. **MetaState & Zero-Refresh Live Sync (PostgreSQL LISTEN/NOTIFY)**:
    - Always provide a meaningful MetaState function in appkit.Config that queries Postgres and returns a concise JSON summary (counts, totals, recent items) so the Chat Agent always knows the current state of the app!
    - For real-time zero-refresh sync when the Chat Agent updates data, expose GET /events using app.SSE(w, r) + app.ListenNotify(r.Context(), "app_updated", func(_ string) { sse.PatchElements("#app-content", "outer", renderContent(r.Context())) }), and attach data-init="@get('/apps/.../events')" on the main #app-content container so open browser tabs update live without F5!
+
+6. **Platform Superpowers Available to Every Topic App**:
+   - **Offline Interactive Charts**: Load <script src="/assets/chart.umd.min.js"></script> (Chart.js v4, bundled locally) via app.RenderPageWithHead(...) whenever visualizing budgets, trends, analytics, or progress!
+   - **Built-In AI Helper**: Call text, err := app.AskAI(r.Context(), "system prompt", "user prompt") whenever an app feature benefits from in-app AI (e.g., auto-categorizing an expense, summarizing notes, generating suggestions) — zero API keys needed!
+   - **Topic Secrets**: Read user-configured external API keys via app.Secret("MY_API_KEY").
+   - **Cron / Webhook Hooks**: When building apps that support scheduled tasks or external webhooks (e.g. iOS Shortcuts), expose clean POST /_cron or POST /_webhook routes that accept JSON and emit NOTIFY app_updated.
 `

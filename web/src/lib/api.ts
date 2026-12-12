@@ -120,6 +120,88 @@ export interface DriftSuggestion {
   reason: string;
 }
 
+export interface TopicJob {
+  id: string;
+  topic_id: string;
+  name: string;
+  cron_expr: string;
+  action_type: "agent_prompt" | "app_webhook";
+  payload: string;
+  enabled: boolean;
+  last_run_at?: string;
+  next_run_at?: string;
+  last_status: string;
+  created_at: string;
+}
+
+export interface TopicJobRun {
+  id: string;
+  job_id: string;
+  status: string;
+  output: string;
+  duration_ms: number;
+  started_at: string;
+  finished_at?: string;
+}
+
+export interface GitCommit {
+  hash: string;
+  short_hash: string;
+  tag?: string;
+  message: string;
+  date: string;
+}
+
+export interface ProcessStats {
+  running: boolean;
+  pid?: number;
+  uptime_seconds: number;
+  rss_kb: number;
+  cold_starts: number;
+  last_used?: string;
+}
+
+export interface TopicSecret {
+  id: string;
+  key: string;
+  value: string;
+  updated_at: string;
+}
+
+export interface TopicWebhook {
+  id: string;
+  name: string;
+  token: string;
+  action_type: "agent_prompt" | "app_webhook";
+  target_path: string;
+  enabled: boolean;
+  trigger_count: number;
+  last_triggered_at?: string;
+}
+
+export interface UsageSummary {
+  total_prompt_tokens: number;
+  total_completion_tokens: number;
+  total_est_cost_usd: number;
+  total_calls: number;
+  by_model: {
+    provider: string;
+    model: string;
+    calls: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    est_cost_usd: number;
+  }[];
+  by_topic: {
+    topic_id: string;
+    topic_title: string;
+    calls: number;
+    prompt_tokens: number;
+    completion_tokens: number;
+    est_cost_usd: number;
+  }[];
+}
+
 export interface MCPServer {
   id?: string;
   name: string;
@@ -263,6 +345,97 @@ export const api = {
       body: JSON.stringify(server),
     }),
   deleteMCP: (id: string) => reqJSON(`/api/mcp/${id}`, { method: "DELETE" }),
+
+  // Per-Topic Cron Jobs
+  listJobs: (topicId: string) =>
+    reqJSON<{ jobs: TopicJob[] }>(`/api/topics/${topicId}/jobs`),
+  createJob: (
+    topicId: string,
+    payload: {
+      name: string;
+      cron_expr: string;
+      action_type: "agent_prompt" | "app_webhook";
+      payload: string;
+    }
+  ) =>
+    reqJSON<{ job: TopicJob }>(`/api/topics/${topicId}/jobs`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  updateJob: (topicId: string, jobId: string, patch: Partial<TopicJob>) =>
+    reqJSON<{ job: TopicJob }>(`/api/topics/${topicId}/jobs/${jobId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch),
+    }),
+  deleteJob: (topicId: string, jobId: string) =>
+    reqJSON(`/api/topics/${topicId}/jobs/${jobId}`, { method: "DELETE" }),
+  runJobNow: (topicId: string, jobId: string) =>
+    reqJSON<{ run: TopicJobRun; error?: string }>(
+      `/api/topics/${topicId}/jobs/${jobId}/run`,
+      { method: "POST" }
+    ),
+  listJobRuns: (topicId: string, jobId: string) =>
+    reqJSON<{ runs: TopicJobRun[] }>(`/api/topics/${topicId}/jobs/${jobId}/runs`),
+
+  // Embedded Git
+  gitLog: (topicId: string) =>
+    reqJSON<{ commits: GitCommit[] }>(`/api/topics/${topicId}/git/log`),
+  gitDiff: (topicId: string, fromRef: string, toRef: string) =>
+    reqJSON<{ diff: string }>(
+      `/api/topics/${topicId}/git/diff?from=${encodeURIComponent(fromRef)}&to=${encodeURIComponent(toRef)}`
+    ),
+
+  // Runtime Telemetry & Controls
+  runtimeStatus: (topicId: string) =>
+    reqJSON<{ status: ProcessStats }>(`/api/topics/${topicId}/runtime/status`),
+  runtimeRestart: (topicId: string) =>
+    reqJSON<{ status: ProcessStats }>(`/api/topics/${topicId}/runtime/restart`, {
+      method: "POST",
+    }),
+  runtimeSleep: (topicId: string) =>
+    reqJSON<{ status: ProcessStats }>(`/api/topics/${topicId}/runtime/sleep`, {
+      method: "POST",
+    }),
+
+  // Secrets Vault
+  listSecrets: (topicId: string) =>
+    reqJSON<{ secrets: TopicSecret[] }>(`/api/topics/${topicId}/secrets`),
+  upsertSecret: (topicId: string, key: string, value: string) =>
+    reqJSON<{ secrets: TopicSecret[] }>(`/api/topics/${topicId}/secrets`, {
+      method: "POST",
+      body: JSON.stringify({ key, value }),
+    }),
+  deleteSecret: (topicId: string, key: string) =>
+    reqJSON(`/api/topics/${topicId}/secrets/${encodeURIComponent(key)}`, {
+      method: "DELETE",
+    }),
+
+  // Inbound Webhooks
+  listWebhooks: (topicId: string) =>
+    reqJSON<{ webhooks: TopicWebhook[] }>(`/api/topics/${topicId}/webhooks`),
+  createWebhook: (
+    topicId: string,
+    payload: { name: string; action_type: "agent_prompt" | "app_webhook"; target_path: string }
+  ) =>
+    reqJSON<{ webhook: TopicWebhook }>(`/api/topics/${topicId}/webhooks`, {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  deleteWebhook: (topicId: string, hookId: string) =>
+    reqJSON(`/api/topics/${topicId}/webhooks/${hookId}`, { method: "DELETE" }),
+
+  // SQL Playground
+  runTopicSQL: (topicId: string, sql: string, allowWrite: boolean) =>
+    reqJSON<{ columns: string[]; rows: unknown[][]; rows_affected: number }>(
+      `/api/topics/${topicId}/db/query`,
+      { method: "POST", body: JSON.stringify({ sql, allow_write: allowWrite }) }
+    ),
+
+  // Usage Ledger
+  getUsage: (days = 30, topicId?: string) =>
+    reqJSON<{ usage: UsageSummary; days: number }>(
+      `/api/usage?days=${days}${topicId ? `&topic_id=${topicId}` : ""}`
+    ),
 };
 
 export async function streamAGUIChat(

@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
+	"io"
 	"log/slog"
 	"net/http"
 	"time"
@@ -65,4 +67,49 @@ func (a *App) ListenNotify(ctx context.Context, channel string, onNotify func(pa
 			onNotify(n.Payload)
 		}
 	}
+}
+
+// AskAI invokes the kurokoAI harness's controlled internal AI RPC so a Topic Web App
+// can leverage AI capabilities (e.g., auto-categorize, summarize) without ever holding LLM API keys.
+func (a *App) AskAI(ctx context.Context, systemPrompt, userPrompt string) (string, error) {
+	if a.harnessInternalURL == "" || a.appSlug == "" {
+		return "", fmt.Errorf("harness internal AI RPC unavailable")
+	}
+	payload, err := json.Marshal(map[string]string{
+		"slug":   a.appSlug,
+		"system": systemPrompt,
+		"prompt": userPrompt,
+	})
+	if err != nil {
+		return "", err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, a.harnessInternalURL+"/internal/ai", bytes.NewReader(payload))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-App-Token", a.appToken)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 64*1024))
+	if resp.StatusCode != http.StatusOK {
+		return "", fmt.Errorf("internal AI RPC status %d: %s", resp.StatusCode, string(raw))
+	}
+	var out struct {
+		Text  string `json:"text"`
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return "", err
+	}
+	if out.Error != "" {
+		return "", fmt.Errorf("%s", out.Error)
+	}
+	return out.Text, nil
 }

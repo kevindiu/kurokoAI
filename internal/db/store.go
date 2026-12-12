@@ -191,6 +191,70 @@ func (s *Store) Migrate(ctx context.Context) error {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 	CREATE INDEX IF NOT EXISTS idx_topic_files_topic ON topic_files(topic_id, created_at DESC);
+
+	CREATE TABLE IF NOT EXISTS topic_jobs (
+		id UUID PRIMARY KEY,
+		topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		cron_expr TEXT NOT NULL,
+		action_type TEXT NOT NULL DEFAULT 'agent_prompt',
+		payload TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL DEFAULT TRUE,
+		last_run_at TIMESTAMPTZ,
+		next_run_at TIMESTAMPTZ,
+		last_status TEXT NOT NULL DEFAULT 'idle',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_topic_jobs_topic ON topic_jobs(topic_id, created_at ASC);
+
+	CREATE TABLE IF NOT EXISTS topic_job_runs (
+		id UUID PRIMARY KEY,
+		job_id UUID NOT NULL REFERENCES topic_jobs(id) ON DELETE CASCADE,
+		topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+		status TEXT NOT NULL DEFAULT 'running',
+		output TEXT NOT NULL DEFAULT '',
+		duration_ms BIGINT NOT NULL DEFAULT 0,
+		started_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		finished_at TIMESTAMPTZ
+	);
+	CREATE INDEX IF NOT EXISTS idx_topic_job_runs_job ON topic_job_runs(job_id, started_at DESC);
+
+	CREATE TABLE IF NOT EXISTS topic_secrets (
+		id UUID PRIMARY KEY,
+		topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+		key TEXT NOT NULL,
+		value_enc TEXT NOT NULL,
+		updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+		UNIQUE(topic_id, key)
+	);
+
+	CREATE TABLE IF NOT EXISTS topic_webhooks (
+		id UUID PRIMARY KEY,
+		topic_id UUID NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+		name TEXT NOT NULL,
+		token TEXT NOT NULL UNIQUE,
+		action_type TEXT NOT NULL DEFAULT 'app_webhook',
+		target_path TEXT NOT NULL DEFAULT '/_webhook',
+		enabled BOOLEAN NOT NULL DEFAULT TRUE,
+		trigger_count BIGINT NOT NULL DEFAULT 0,
+		last_triggered_at TIMESTAMPTZ,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_topic_webhooks_topic ON topic_webhooks(topic_id, created_at ASC);
+
+	CREATE TABLE IF NOT EXISTS llm_usage (
+		id UUID PRIMARY KEY,
+		topic_id UUID REFERENCES topics(id) ON DELETE SET NULL,
+		provider TEXT NOT NULL,
+		model TEXT NOT NULL,
+		role TEXT NOT NULL,
+		prompt_tokens BIGINT NOT NULL DEFAULT 0,
+		completion_tokens BIGINT NOT NULL DEFAULT 0,
+		est_cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0,
+		latency_ms BIGINT NOT NULL DEFAULT 0,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at DESC);
 	`, vectorCol, vectorCol)
 
 	_, err := s.pool.Exec(ctx, ddl)

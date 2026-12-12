@@ -129,37 +129,35 @@ export function WorkspaceView({
 
   return (
     <div className="flex flex-1 flex-col lg:flex-row overflow-hidden">
-      {/* Mobile / Narrow Screen Tab Switcher when Topic App is live */}
-      {hasApp && (
-        <div className="flex lg:hidden border-b border-slate-200 bg-white px-3 py-1.5 gap-2">
-          <button
-            onClick={() => setMobileTab("chat")}
-            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold cursor-pointer ${
-              mobileTab === "chat"
-                ? "bg-slate-900 text-white"
-                : "text-slate-600 hover:bg-slate-100"
-            }`}
-          >
-            <MessageSquare className="h-3.5 w-3.5" /> Chat
-          </button>
-          <button
-            onClick={() => setMobileTab("app")}
-            className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold cursor-pointer ${
-              mobileTab === "app"
-                ? "bg-slate-900 text-white"
-                : "text-slate-600 hover:bg-slate-100"
-            }`}
-          >
-            <AppWindow className="h-3.5 w-3.5" /> Live App (/apps/{detail.topic.slug})
-          </button>
-        </div>
-      )}
+      {/* Mobile / Narrow Screen Tab Switcher (Always available for App, Schedules, & Tools) */}
+      <div className="flex lg:hidden border-b border-slate-200 bg-white px-3 py-1.5 gap-2">
+        <button
+          onClick={() => setMobileTab("chat")}
+          className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold cursor-pointer ${
+            mobileTab === "chat"
+              ? "bg-slate-900 text-white"
+              : "text-slate-600 hover:bg-slate-100"
+          }`}
+        >
+          <MessageSquare className="h-3.5 w-3.5" /> Chat
+        </button>
+        <button
+          onClick={() => setMobileTab("app")}
+          className={`flex-1 inline-flex items-center justify-center gap-1.5 rounded-lg py-1.5 text-xs font-semibold cursor-pointer ${
+            mobileTab === "app"
+              ? "bg-slate-900 text-white"
+              : "text-slate-600 hover:bg-slate-100"
+          }`}
+        >
+          <AppWindow className="h-3.5 w-3.5" /> {hasApp ? `App (/apps/${detail.topic.slug})` : "Schedules & Tools"}
+        </button>
+      </div>
 
       {/* Left Chat Pane */}
       <div
         className={`flex flex-col flex-1 lg:flex-none h-full overflow-hidden transition-all ${
-          hasApp && mobileTab === "app" ? "hidden lg:flex" : "flex"
-        } ${hasApp && showAppPane ? "lg:w-[44%] lg:min-w-[340px]" : "lg:w-full"}`}
+          mobileTab === "app" ? "hidden lg:flex" : "flex"
+        } ${showAppPane ? "lg:w-[44%] lg:min-w-[340px]" : "lg:w-full"}`}
       >
         {/* Topic Header */}
         <div className="flex items-center justify-between border-b border-slate-200 bg-white px-5 py-3">
@@ -176,16 +174,14 @@ export function WorkspaceView({
           </div>
 
           <div className="hidden lg:flex items-center gap-2">
-            {hasApp && (
-              <Button
-                variant={showAppPane ? "default" : "outline"}
-                size="sm"
-                onClick={() => setShowAppPane((v) => !v)}
-              >
-                <AppWindow className="h-3.5 w-3.5" />
-                {showAppPane ? "Hide App" : "Show App"}
-              </Button>
-            )}
+            <Button
+              variant={showAppPane ? "default" : "outline"}
+              size="sm"
+              onClick={() => setShowAppPane((v) => !v)}
+            >
+              <AppWindow className="h-3.5 w-3.5" />
+              {showAppPane ? "Hide Panel" : hasApp ? "Show App & Tools" : "Schedules & Tools"}
+            </Button>
           </div>
         </div>
 
@@ -475,28 +471,26 @@ export function WorkspaceView({
         </form>
       </div>
 
-      {/* Right Live Topic Web App Canvas (Desktop Split-View + Mobile Tab) */}
-      {hasApp && (
-        <div
-          className={`flex-1 h-full overflow-hidden ${
-            mobileTab === "app" ? "block" : "hidden"
-          } ${showAppPane ? "lg:block" : "lg:hidden"}`}
-        >
-          <AppCanvas
-            topic={detail.topic}
-            versions={detail.versions}
-            tables={detail.tables}
-            developerMode={developerMode}
-            reloadKey={appReloadKey}
-            onTopicUpdated={onRefreshDetail}
-            onFixError={(errText, stack) =>
-              onSendMessage(
-                `The web app hit a runtime error. Please fix it automatically and rebuild:\nError: ${errText}\nStack:\n${stack.slice(0, 1200)}`
-              )
-            }
-          />
-        </div>
-      )}
+      {/* Right Live Topic Web App & Engineering Tools Canvas */}
+      <div
+        className={`flex-1 h-full overflow-hidden ${
+          mobileTab === "app" ? "block" : "hidden"
+        } ${showAppPane ? "lg:block" : "lg:hidden"}`}
+      >
+        <AppCanvas
+          topic={detail.topic}
+          versions={detail.versions}
+          tables={detail.tables}
+          developerMode={developerMode}
+          reloadKey={appReloadKey}
+          onTopicUpdated={onRefreshDetail}
+          onFixError={(errText, stack) =>
+            onSendMessage(
+              `The web app hit a runtime error. Please fix it automatically and rebuild:\nError: ${errText}\nStack:\n${stack.slice(0, 1200)}`
+            )
+          }
+        />
+      </div>
     </div>
   );
 }

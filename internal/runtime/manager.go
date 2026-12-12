@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -24,11 +25,22 @@ import (
 	"github.com/kevindiu/kurokoAI/internal/db"
 )
 
+// ProcessStats reports live observability telemetry for a Topic App subprocess.
+type ProcessStats struct {
+	Running       bool       `json:"running"`
+	PID           int        `json:"pid,omitempty"`
+	UptimeSeconds int64      `json:"uptime_seconds"`
+	RSSKB         int64      `json:"rss_kb"`
+	ColdStarts    int64      `json:"cold_starts"`
+	LastUsed      *time.Time `json:"last_used,omitempty"`
+}
+
 type managedProc struct {
 	slug       string
 	socketPath string
 	token      string
 	cmd        *exec.Cmd
+	startedAt  time.Time
 	lastUsed   time.Time
 	done       chan struct{}
 }
@@ -37,22 +49,24 @@ type managedProc struct {
 // providing ~20ms Unix-socket cold starts, idle scale-to-zero, secret isolation, and
 // path-scoped CSP reverse proxying under /apps/{slug}/.
 type Manager struct {
-	cfg      *config.Config
-	store    *db.Store
-	mu       sync.Mutex
-	procs    map[string]*managedProc
-	locks    map[string]*sync.Mutex
-	stopOnce sync.Once
-	stopCh   chan struct{}
+	cfg        *config.Config
+	store      *db.Store
+	mu         sync.Mutex
+	procs      map[string]*managedProc
+	coldStarts map[string]int64
+	locks      map[string]*sync.Mutex
+	stopOnce   sync.Once
+	stopCh     chan struct{}
 }
 
 func NewManager(cfg *config.Config, store *db.Store) *Manager {
 	m := &Manager{
-		cfg:    cfg,
-		store:  store,
-		procs:  make(map[string]*managedProc),
-		locks:  make(map[string]*sync.Mutex),
-		stopCh: make(chan struct{}),
+		cfg:        cfg,
+		store:      store,
+		procs:      make(map[string]*managedProc),
+		coldStarts: make(map[string]int64),
+		locks:      make(map[string]*sync.Mutex),
+		stopCh:     make(chan struct{}),
 	}
 	go m.idleReaper()
 	return m
@@ -82,6 +96,104 @@ func (m *Manager) CurrentBinary(slug string) string {
 // CurrentSource returns the path to the active main.go source for a topic slug.
 func (m *Manager) CurrentSource(slug string) string {
 	return filepath.Join(m.AppDir(slug), "current", "src", "main.go")
+}
+
+// RepoDir returns the embedded Git repository directory for a topic's generated source code.
+func (m *Manager) RepoDir(slug string) string {
+	return filepath.Join(m.AppDir(slug), "repo")
+}
+
+// LogFile returns the runtime stdout/stderr log path for a topic subprocess.
+func (m *Manager) LogFile(slug string) string {
+	return filepath.Join(m.AppDir(slug), "runtime.log")
+}
+
+// Status returns live process telemetry (running/sleeping, PID, RSS memory, uptime, cold-start count).
+func (m *Manager) Status(slug string) ProcessStats {
+	m.mu.Lock()
+	p, ok := m.procs[slug]
+	starts := m.coldStarts[slug]
+	m.mu.Unlock()
+
+	if !ok {
+		return ProcessStats{Running: false, ColdStarts: starts}
+	}
+	select {
+	case <-p.done:
+		return ProcessStats{Running: false, ColdStarts: starts}
+	default:
+	}
+
+	pid := 0
+	var rssKB int64
+	if p.cmd != nil && p.cmd.Process != nil {
+		pid = p.cmd.Process.Pid
+		rssKB = readProcessRSSKB(pid)
+	}
+	last := p.lastUsed
+	return ProcessStats{
+		Running:       true,
+		PID:           pid,
+		UptimeSeconds: int64(time.Since(p.startedAt).Seconds()),
+		RSSKB:         rssKB,
+		ColdStarts:    starts,
+		LastUsed:      &last,
+	}
+}
+
+// StreamLogs sends recent log lines and then tails new lines appended to runtime.log until ctx is cancelled.
+func (m *Manager) StreamLogs(ctx context.Context, slug string, onChunk func(string)) error {
+	logPath := m.LogFile(slug)
+	var offset int64
+	if info, err := os.Stat(logPath); err == nil {
+		if info.Size() > 32*1024 {
+			offset = info.Size() - 32*1024
+		}
+	}
+
+	readNew := func() {
+		f, err := os.Open(logPath)
+		if err != nil {
+			return
+		}
+		defer f.Close()
+		info, err := f.Stat()
+		if err != nil || info.Size() <= offset {
+			return
+		}
+		if _, err := f.Seek(offset, io.SeekStart); err != nil {
+			return
+		}
+		buf, err := io.ReadAll(io.LimitReader(f, 64*1024))
+		if err == nil && len(buf) > 0 {
+			offset += int64(len(buf))
+			onChunk(string(buf))
+		}
+	}
+
+	readNew()
+	ticker := time.NewTicker(500 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-ticker.C:
+			readNew()
+		}
+	}
+}
+
+func readProcessRSSKB(pid int) int64 {
+	if pid <= 0 {
+		return 0
+	}
+	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(pid)).Output()
+	if err != nil {
+		return 0
+	}
+	v, _ := strconv.ParseInt(strings.TrimSpace(string(out)), 10, 64)
+	return v
 }
 
 // ValidateAppToken checks whether a callback token matches an active running subprocess.
@@ -131,8 +243,9 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 
 	cmd := exec.Command(binPath)
 	cmd.Dir = filepath.Dir(binPath)
-	// STRICT SECRET ISOLATION: child apps NEVER inherit host LLM keys or master DB credentials
-	cmd.Env = []string{
+	// STRICT SECRET ISOLATION: child apps NEVER inherit host LLM keys or master DB credentials.
+	// Only this topic's own Secrets Vault entries are injected as SECRET_<KEY>.
+	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.TempDir(),
 		"APP_SOCKET=" + sockPath,
@@ -142,8 +255,16 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		"APP_SLUG=" + topic.Slug,
 		"HARNESS_INTERNAL_URL=http://127.0.0.1:" + m.cfg.Port,
 	}
+	if m.store != nil {
+		if secrets, err := m.store.ListTopicSecrets(ctx, topic.ID, true); err == nil {
+			for _, sec := range secrets {
+				env = append(env, "SECRET_"+sec.Key+"="+sec.Value)
+			}
+		}
+	}
+	cmd.Env = env
 
-	logFile, _ := os.OpenFile(filepath.Join(m.AppDir(topic.Slug), "runtime.log"), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+	logFile, _ := os.OpenFile(m.LogFile(topic.Slug), os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if logFile != nil {
 		cmd.Stdout = logFile
 		cmd.Stderr = logFile
@@ -156,12 +277,14 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 		return "", fmt.Errorf("start topic app %q: %w", topic.Slug, err)
 	}
 
+	now := time.Now()
 	proc := &managedProc{
 		slug:       topic.Slug,
 		socketPath: sockPath,
 		token:      token,
 		cmd:        cmd,
-		lastUsed:   time.Now(),
+		startedAt:  now,
+		lastUsed:   now,
 		done:       make(chan struct{}),
 	}
 
@@ -185,6 +308,7 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 
 	m.mu.Lock()
 	m.procs[topic.Slug] = proc
+	m.coldStarts[topic.Slug]++
 	m.mu.Unlock()
 
 	slog.Info("topic app cold-started", "slug", topic.Slug, "socket", sockPath)

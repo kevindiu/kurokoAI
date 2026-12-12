@@ -3,19 +3,56 @@ package llm
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
+	"time"
 
+	"github.com/google/uuid"
 	"github.com/kevindiu/kurokoAI/internal/config"
 )
 
+type topicCtxKey struct{}
+
+// WithTopicID attaches a Topic ID to ctx so the LLM Router can attribute token usage to that topic.
+func WithTopicID(ctx context.Context, topicID uuid.UUID) context.Context {
+	return context.WithValue(ctx, topicCtxKey{}, topicID)
+}
+
+func topicIDFromCtx(ctx context.Context) *uuid.UUID {
+	if v, ok := ctx.Value(topicCtxKey{}).(uuid.UUID); ok && v != uuid.Nil {
+		return &v
+	}
+	return nil
+}
+
+// UsageEvent captures token usage and cost for one LLM call.
+type UsageEvent struct {
+	TopicID          *uuid.UUID
+	Provider         string
+	Model            string
+	Role             string
+	PromptTokens     int64
+	CompletionTokens int64
+	EstCostUSD       float64
+	LatencyMs        int64
+}
+
 // Router resolves role-based model requests to live configured LLM providers.
 type Router struct {
-	mu       sync.RWMutex
-	settings config.RuntimeSettings
+	mu        sync.RWMutex
+	settings  config.RuntimeSettings
+	usageHook func(UsageEvent)
 }
 
 func NewRouter(settings config.RuntimeSettings) *Router {
 	return &Router{settings: settings}
+}
+
+// SetUsageHook registers a callback invoked after every LLM generation for cost & token telemetry.
+func (r *Router) SetUsageHook(fn func(UsageEvent)) {
+	r.mu.Lock()
+	r.usageHook = fn
+	r.mu.Unlock()
 }
 
 func (r *Router) UpdateSettings(settings config.RuntimeSettings) {
@@ -73,7 +110,7 @@ func (r *Router) Resolve(role Role) (Provider, string, error) {
 	return prov, model, nil
 }
 
-// Generate routes a request using the specified harness role.
+// Generate routes a request using the specified harness role and emits usage telemetry.
 func (r *Router) Generate(ctx context.Context, role Role, req Request, onStream func(StreamEvent)) (*Response, error) {
 	prov, model, err := r.Resolve(role)
 	if err != nil {
@@ -82,7 +119,53 @@ func (r *Router) Generate(ctx context.Context, role Role, req Request, onStream 
 	if req.Model == "" {
 		req.Model = model
 	}
-	return prov.Generate(ctx, req, onStream)
+	start := time.Now()
+	resp, err := prov.Generate(ctx, req, onStream)
+	if err == nil && resp != nil {
+		r.mu.RLock()
+		hook := r.usageHook
+		r.mu.RUnlock()
+		if hook != nil {
+			hook(UsageEvent{
+				TopicID:          topicIDFromCtx(ctx),
+				Provider:         prov.ID(),
+				Model:            req.Model,
+				Role:             string(role),
+				PromptTokens:     resp.PromptTokens,
+				CompletionTokens: resp.CompletionTokens,
+				EstCostUSD:       EstimateCostUSD(req.Model, resp.PromptTokens, resp.CompletionTokens),
+				LatencyMs:        time.Since(start).Milliseconds(),
+			})
+		}
+	}
+	return resp, err
+}
+
+// EstimateCostUSD calculates an approximate USD cost per 1M input/output tokens for mainstream models.
+func EstimateCostUSD(model string, promptTok, compTok int64) float64 {
+	m := strings.ToLower(model)
+	var inPerM, outPerM float64
+	switch {
+	case strings.Contains(m, "opus"):
+		inPerM, outPerM = 15.0, 75.0
+	case strings.Contains(m, "sonnet"):
+		inPerM, outPerM = 3.0, 15.0
+	case strings.Contains(m, "haiku"):
+		inPerM, outPerM = 0.8, 4.0
+	case strings.Contains(m, "gpt-4.1-mini") || strings.Contains(m, "gpt-4o-mini"):
+		inPerM, outPerM = 0.4, 1.6
+	case strings.Contains(m, "gpt-4"):
+		inPerM, outPerM = 2.0, 8.0
+	case strings.Contains(m, "gemini-2.5-pro") || strings.Contains(m, "gemini-3"):
+		inPerM, outPerM = 1.25, 10.0
+	case strings.Contains(m, "gemini"):
+		inPerM, outPerM = 0.15, 0.60
+	case strings.Contains(m, "ollama") || strings.Contains(m, "qwen") || strings.Contains(m, "llama"):
+		inPerM, outPerM = 0.0, 0.0
+	default:
+		inPerM, outPerM = 1.0, 4.0
+	}
+	return (float64(promptTok)*inPerM + float64(compTok)*outPerM) / 1_000_000.0
 }
 
 // Embed computes embeddings if an embedding provider is configured (returns nil, nil if unconfigured).
