@@ -4,8 +4,10 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
 	"log/slog"
 	"net"
@@ -25,13 +27,19 @@ import (
 	"github.com/kevindiu/kurokoAI/internal/db"
 )
 
+// ErrCircuitOpen is returned when a Topic App has tripped the crash-loop circuit breaker (3+ crashes in 60s).
+var ErrCircuitOpen = errors.New("circuit breaker tripped: app crashed repeatedly in the last 60s")
+
 // ProcessStats reports live observability telemetry for a Topic App subprocess.
 type ProcessStats struct {
 	Running       bool       `json:"running"`
 	PID           int        `json:"pid,omitempty"`
 	UptimeSeconds int64      `json:"uptime_seconds"`
 	RSSKB         int64      `json:"rss_kb"`
+	MemLimit      string     `json:"mem_limit"`
 	ColdStarts    int64      `json:"cold_starts"`
+	CrashCount    int        `json:"crash_count"`
+	CircuitOpen   bool       `json:"circuit_open"`
 	LastUsed      *time.Time `json:"last_used,omitempty"`
 }
 
@@ -46,30 +54,87 @@ type managedProc struct {
 }
 
 // Manager supervises compiled Go Topic Web App subprocesses inside the same container,
-// providing ~20ms Unix-socket cold starts, idle scale-to-zero, secret isolation, and
-// path-scoped CSP reverse proxying under /apps/{slug}/.
+// providing ~20ms Unix-socket cold starts, idle scale-to-zero, secret isolation, GOMEMLIMIT caps,
+// crash-loop circuit breaking, and path-scoped CSP reverse proxying under /apps/{slug}/.
 type Manager struct {
-	cfg        *config.Config
-	store      *db.Store
-	mu         sync.Mutex
-	procs      map[string]*managedProc
-	coldStarts map[string]int64
-	locks      map[string]*sync.Mutex
-	stopOnce   sync.Once
-	stopCh     chan struct{}
+	cfg              *config.Config
+	store            *db.Store
+	mu               sync.Mutex
+	procs            map[string]*managedProc
+	coldStarts       map[string]int64
+	crashes          map[string][]time.Time
+	circuitOpen      map[string]bool
+	stopping         map[string]bool
+	locks            map[string]*sync.Mutex
+	onCircuitTripped func(slug string, crashCount int)
+	stopOnce         sync.Once
+	stopCh           chan struct{}
 }
 
 func NewManager(cfg *config.Config, store *db.Store) *Manager {
 	m := &Manager{
-		cfg:        cfg,
-		store:      store,
-		procs:      make(map[string]*managedProc),
-		coldStarts: make(map[string]int64),
-		locks:      make(map[string]*sync.Mutex),
-		stopCh:     make(chan struct{}),
+		cfg:         cfg,
+		store:       store,
+		procs:       make(map[string]*managedProc),
+		coldStarts:  make(map[string]int64),
+		crashes:     make(map[string][]time.Time),
+		circuitOpen: make(map[string]bool),
+		stopping:    make(map[string]bool),
+		locks:       make(map[string]*sync.Mutex),
+		stopCh:      make(chan struct{}),
 	}
 	go m.idleReaper()
 	return m
+}
+
+// SetCircuitTrippedHook registers a callback fired whenever a topic app trips the crash-loop circuit breaker.
+func (m *Manager) SetCircuitTrippedHook(fn func(slug string, crashCount int)) {
+	m.mu.Lock()
+	m.onCircuitTripped = fn
+	m.mu.Unlock()
+}
+
+// ResetCircuit clears a tripped crash-loop circuit breaker for a topic slug.
+func (m *Manager) ResetCircuit(slug string) {
+	m.mu.Lock()
+	delete(m.circuitOpen, slug)
+	delete(m.crashes, slug)
+	m.mu.Unlock()
+}
+
+// recordUnexpectedExit updates the 60s sliding crash window and trips the circuit breaker at >= 3 crashes.
+func (m *Manager) recordUnexpectedExit(slug string) (tripped bool, count int) {
+	now := time.Now()
+	cutoff := now.Add(-60 * time.Second)
+	m.mu.Lock()
+	if m.stopping[slug] {
+		m.mu.Unlock()
+		return false, 0
+	}
+	var recent []time.Time
+	for _, ts := range m.crashes[slug] {
+		if ts.After(cutoff) {
+			recent = append(recent, ts)
+		}
+	}
+	recent = append(recent, now)
+	m.crashes[slug] = recent
+	count = len(recent)
+	var hook func(string, int)
+	if count >= 3 && !m.circuitOpen[slug] {
+		m.circuitOpen[slug] = true
+		tripped = true
+		hook = m.onCircuitTripped
+	}
+	m.mu.Unlock()
+
+	if tripped {
+		slog.Error("topic app crash-loop circuit breaker tripped", "slug", slug, "crashes_60s", count)
+		if hook != nil {
+			go hook(slug, count)
+		}
+	}
+	return tripped, count
 }
 
 func (m *Manager) slugLock(slug string) *sync.Mutex {
@@ -108,19 +173,38 @@ func (m *Manager) LogFile(slug string) string {
 	return filepath.Join(m.AppDir(slug), "runtime.log")
 }
 
-// Status returns live process telemetry (running/sleeping, PID, RSS memory, uptime, cold-start count).
+// Status returns live process telemetry (running/sleeping, PID, RSS memory, uptime, cold-start count, circuit state).
 func (m *Manager) Status(slug string) ProcessStats {
 	m.mu.Lock()
 	p, ok := m.procs[slug]
 	starts := m.coldStarts[slug]
+	open := m.circuitOpen[slug]
+	crashCnt := len(m.crashes[slug])
 	m.mu.Unlock()
 
+	memLimit := "128MiB"
+	if m.cfg != nil && m.cfg.AppMemLimit != "" {
+		memLimit = m.cfg.AppMemLimit
+	}
+
 	if !ok {
-		return ProcessStats{Running: false, ColdStarts: starts}
+		return ProcessStats{
+			Running:     false,
+			MemLimit:    memLimit,
+			ColdStarts:  starts,
+			CrashCount:  crashCnt,
+			CircuitOpen: open,
+		}
 	}
 	select {
 	case <-p.done:
-		return ProcessStats{Running: false, ColdStarts: starts}
+		return ProcessStats{
+			Running:     false,
+			MemLimit:    memLimit,
+			ColdStarts:  starts,
+			CrashCount:  crashCnt,
+			CircuitOpen: open,
+		}
 	default:
 	}
 
@@ -136,7 +220,10 @@ func (m *Manager) Status(slug string) ProcessStats {
 		PID:           pid,
 		UptimeSeconds: int64(time.Since(p.startedAt).Seconds()),
 		RSSKB:         rssKB,
+		MemLimit:      memLimit,
 		ColdStarts:    starts,
+		CrashCount:    crashCnt,
+		CircuitOpen:   open,
 		LastUsed:      &last,
 	}
 }
@@ -214,6 +301,10 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 	defer lock.Unlock()
 
 	m.mu.Lock()
+	if m.circuitOpen[topic.Slug] {
+		m.mu.Unlock()
+		return "", ErrCircuitOpen
+	}
 	if p, ok := m.procs[topic.Slug]; ok {
 		select {
 		case <-p.done:
@@ -243,11 +334,16 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 
 	cmd := exec.Command(binPath)
 	cmd.Dir = filepath.Dir(binPath)
-	// STRICT SECRET ISOLATION: child apps NEVER inherit host LLM keys or master DB credentials.
-	// Only this topic's own Secrets Vault entries are injected as SECRET_<KEY>.
+	// STRICT SECRET ISOLATION + HARD MEMORY GUARDRAIL (GOMEMLIMIT):
+	// Child apps NEVER inherit host LLM keys or master DB credentials.
+	memLimit := m.cfg.AppMemLimit
+	if memLimit == "" {
+		memLimit = "128MiB"
+	}
 	env := []string{
 		"PATH=" + os.Getenv("PATH"),
 		"HOME=" + os.TempDir(),
+		"GOMEMLIMIT=" + memLimit,
 		"APP_SOCKET=" + sockPath,
 		"APP_BASE_PATH=/apps/" + topic.Slug,
 		"APP_DATABASE_URL=" + creds.DSN,
@@ -289,20 +385,25 @@ func (m *Manager) EnsureRunning(ctx context.Context, topic *db.Topic) (string, e
 	}
 
 	go func() {
-		_ = cmd.Wait()
+		waitErr := cmd.Wait()
 		if logFile != nil {
 			_ = logFile.Close()
 		}
 		close(proc.done)
 		m.mu.Lock()
+		wasStopping := m.stopping[topic.Slug]
 		if cur, ok := m.procs[topic.Slug]; ok && cur == proc {
 			delete(m.procs, topic.Slug)
 		}
 		m.mu.Unlock()
+		if !wasStopping && waitErr != nil {
+			m.recordUnexpectedExit(topic.Slug)
+		}
 	}()
 
 	if err := WaitForSocketHealth(ctx, sockPath, proc.done, 5*time.Second); err != nil {
 		_ = cmd.Process.Kill()
+		m.recordUnexpectedExit(topic.Slug)
 		return "", fmt.Errorf("topic app %q failed health check: %w", topic.Slug, err)
 	}
 
@@ -324,6 +425,7 @@ func (m *Manager) Stop(slug string) {
 	m.mu.Lock()
 	p, ok := m.procs[slug]
 	if ok {
+		m.stopping[slug] = true
 		delete(m.procs, slug)
 	}
 	m.mu.Unlock()
@@ -331,6 +433,12 @@ func (m *Manager) Stop(slug string) {
 	if !ok {
 		return
 	}
+	defer func() {
+		m.mu.Lock()
+		delete(m.stopping, slug)
+		m.mu.Unlock()
+	}()
+
 	_ = p.cmd.Process.Signal(syscall.SIGTERM)
 	select {
 	case <-p.done:
@@ -340,9 +448,10 @@ func (m *Manager) Stop(slug string) {
 	_ = os.Remove(p.socketPath)
 }
 
-// Restart stops any running instance so the next request or immediate call boots the new release.
+// Restart stops any running instance, resets any tripped crash-loop circuit breaker, and wakes the new release.
 func (m *Manager) Restart(ctx context.Context, topic *db.Topic) error {
 	m.Stop(topic.Slug)
+	m.ResetCircuit(topic.Slug)
 	_, err := m.EnsureRunning(ctx, topic)
 	return err
 }
@@ -458,6 +567,19 @@ func (m *Manager) ServeSubPath(w http.ResponseWriter, r *http.Request, topic *db
 
 	sock, err := m.EnsureRunning(r.Context(), topic)
 	if err != nil {
+		if errors.Is(err, ErrCircuitOpen) {
+			payload, _ := json.Marshal(map[string]string{
+				"type":  "kuroko:fix_error",
+				"slug":  topic.Slug,
+				"error": "Crash-loop circuit breaker tripped (3+ crashes in 60s). Please inspect runtime.log and fix the startup/crash bug.",
+				"stack": "",
+			})
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = fmt.Fprintf(w, `<!doctype html><html><head><meta charset="utf-8"><link rel="stylesheet" href="/assets/appkit.css"></head><body class="appkit-body"><div class="appkit-container"><div class="appkit-card" style="border-color:#fca5a5;background:#fef2f2;margin-top:2rem;"><h2 style="margin:0 0 0.5rem;color:#991b1b;">Crash-Loop Protection Active</h2><p style="color:#7f1d1d;margin:0 0 1rem;"><strong>%s</strong> crashed 3 times within 60 seconds and was automatically paused to protect your server.</p><button class="appkit-btn appkit-btn-primary" onclick='window.parent.postMessage(%s, "*")'>Ask AI to Diagnose &amp; Fix</button></div></div></body></html>`,
+				html.EscapeString(topic.Title), string(payload))
+			return
+		}
 		http.Error(w, "App is currently unavailable: "+err.Error(), http.StatusBadGateway)
 		return
 	}

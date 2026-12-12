@@ -27,6 +27,7 @@ import (
 	"github.com/kevindiu/kurokoAI/internal/harness"
 	"github.com/kevindiu/kurokoAI/internal/llm"
 	mcpclient "github.com/kevindiu/kurokoAI/internal/mcp"
+	"github.com/kevindiu/kurokoAI/internal/notify"
 	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
 	"github.com/kevindiu/kurokoAI/internal/scheduler"
 	"github.com/kevindiu/kurokoAI/web"
@@ -35,16 +36,19 @@ import (
 // Server wires together the Main Shell UI, REST API, AG-UI SSE stream,
 // shared /assets/* for generated Topic Apps, and the /apps/{slug}/ reverse proxy.
 type Server struct {
-	cfg        *config.Config
-	store      *db.Store
-	llmRouter  *llm.Router
-	harness    *harness.Harness
-	builder    *builder.Builder
-	runtime    *appruntime.Manager
-	mcp        *mcpclient.Manager
-	scheduler  *scheduler.Scheduler
-	mux        *http.ServeMux
-	sessionKey []byte
+	cfg           *config.Config
+	store         *db.Store
+	llmRouter     *llm.Router
+	harness       *harness.Harness
+	builder       *builder.Builder
+	runtime       *appruntime.Manager
+	mcp           *mcpclient.Manager
+	scheduler     *scheduler.Scheduler
+	notifier      *notify.Dispatcher
+	aiLimiter     *SlidingRateLimiter
+	notifyLimiter *SlidingRateLimiter
+	mux           *http.ServeMux
+	sessionKey    []byte
 }
 
 func New(
@@ -56,19 +60,23 @@ func New(
 	rt *appruntime.Manager,
 	mcpMgr *mcpclient.Manager,
 	sched *scheduler.Scheduler,
+	notifier *notify.Dispatcher,
 ) *Server {
 	key := sha256.Sum256([]byte("kuroko-session:" + cfg.Password + ":" + cfg.DatabaseURL))
 	s := &Server{
-		cfg:        cfg,
-		store:      store,
-		llmRouter:  llmRouter,
-		harness:    h,
-		builder:    appBuilder,
-		runtime:    rt,
-		mcp:        mcpMgr,
-		scheduler:  sched,
-		mux:        http.NewServeMux(),
-		sessionKey: key[:],
+		cfg:           cfg,
+		store:         store,
+		llmRouter:     llmRouter,
+		harness:       h,
+		builder:       appBuilder,
+		runtime:       rt,
+		mcp:           mcpMgr,
+		scheduler:     sched,
+		notifier:      notifier,
+		aiLimiter:     NewSlidingRateLimiter(20, time.Minute),
+		notifyLimiter: NewSlidingRateLimiter(10, time.Minute),
+		mux:           http.NewServeMux(),
+		sessionKey:    key[:],
 	}
 	s.registerRoutes()
 	s.registerPlatformRoutes()
@@ -190,9 +198,11 @@ func (s *Server) handleAuthLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if subtle.ConstantTimeCompare([]byte(body.Password), []byte(s.cfg.Password)) != 1 {
+		s.audit(r, nil, "owner", "auth.login_failed", "shell", "incorrect password")
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "incorrect password"})
 		return
 	}
+	s.audit(r, nil, "owner", "auth.login_success", "shell", "signed in")
 	http.SetCookie(w, &http.Cookie{
 		Name:     "kuroko_session",
 		Value:    s.signToken("authenticated"),
@@ -275,6 +285,11 @@ func (s *Server) handleAGUIApprove(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	resolved := s.harness.ResolveApproval(body.ApprovalID, body.Approved)
+	act := "mcp.denied"
+	if body.Approved {
+		act = "mcp.approved"
+	}
+	s.audit(r, nil, "owner", act, body.ApprovalID, fmt.Sprintf("resolved=%v", resolved))
 	writeJSON(w, http.StatusOK, map[string]any{"resolved": resolved})
 }
 
@@ -377,6 +392,9 @@ func (s *Server) handleUpdateTopic(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	if body.AppVisibility != nil {
+		s.audit(r, &id, "owner", "topic.visibility_changed", t.Slug, "visibility="+*body.AppVisibility)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{"topic": t})
 }
 
@@ -403,6 +421,7 @@ func (s *Server) handleDeleteTopic(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
 		return
 	}
+	s.audit(r, nil, "owner", "topic.deleted", t.Slug, "dropped isolated DB and files")
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -638,6 +657,7 @@ func (s *Server) handlePutSettings(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.llmRouter.UpdateSettings(incoming)
+	s.audit(r, nil, "owner", "settings.updated", "runtime", "updated provider/routing settings")
 	writeJSON(w, http.StatusOK, map[string]any{"settings": incoming.Masked()})
 }
 

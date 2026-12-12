@@ -19,11 +19,19 @@ import (
 )
 
 func (s *Server) registerPlatformRoutes() {
-	// Internal controlled AI RPC for Topic Apps (app.AskAI without exposing LLM API keys)
+	// Internal controlled AI & Notify RPCs for Topic Apps (rate-limited, zero API keys exposed)
 	s.mux.HandleFunc("POST /internal/ai", s.handleInternalAI)
+	s.mux.HandleFunc("POST /internal/notify", s.handleInternalNotify)
 
 	// External Inbound Webhooks per Topic (/hooks/{slug}/{token})
 	s.mux.HandleFunc("POST /hooks/{slug}/{token}", s.handleInboundWebhook)
+
+	// Outbound Notification Channels & Security Audit Log
+	s.mux.Handle("GET /api/notifications", s.requireAuth(http.HandlerFunc(s.handleListNotifications)))
+	s.mux.Handle("POST /api/notifications", s.requireAuth(http.HandlerFunc(s.handleUpsertNotification)))
+	s.mux.Handle("DELETE /api/notifications/{id}", s.requireAuth(http.HandlerFunc(s.handleDeleteNotification)))
+	s.mux.Handle("POST /api/notifications/test", s.requireAuth(http.HandlerFunc(s.handleTestNotification)))
+	s.mux.Handle("GET /api/audit", s.requireAuth(http.HandlerFunc(s.handleListAuditLogs)))
 
 	// Per-Topic Cron Jobs
 	s.mux.Handle("GET /api/topics/{id}/jobs", s.requireAuth(http.HandlerFunc(s.handleListTopicJobs)))
@@ -78,6 +86,10 @@ func (s *Server) handleInternalAI(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized app token"})
 		return
 	}
+	if !s.aiLimiter.Allow(body.Slug) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded (max 20 AI calls/min per app)"})
+		return
+	}
 	if strings.TrimSpace(body.Prompt) == "" {
 		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "prompt required"})
 		return
@@ -98,6 +110,146 @@ func (s *Server) handleInternalAI(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"text": resp.Text})
 }
 
+// --- Controlled App -> Harness Proactive Push RPC (POST /internal/notify) ---
+
+func (s *Server) handleInternalNotify(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Slug    string `json:"slug"`
+		Title   string `json:"title"`
+		Message string `json:"message"`
+	}
+	if err := json.NewDecoder(io.LimitReader(r.Body, 32*1024)).Decode(&body); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	if !s.runtime.ValidateAppToken(body.Slug, r.Header.Get("X-App-Token")) {
+		writeJSON(w, http.StatusUnauthorized, map[string]any{"error": "unauthorized app token"})
+		return
+	}
+	if !s.notifyLimiter.Allow(body.Slug) {
+		writeJSON(w, http.StatusTooManyRequests, map[string]any{"error": "rate limit exceeded (max 10 notifications/min per app)"})
+		return
+	}
+	if s.notifier == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"delivered": 0})
+		return
+	}
+	n, err := s.notifier.SendAll(r.Context(), body.Title, body.Message, "/apps/"+body.Slug+"/")
+	if err != nil {
+		writeJSON(w, http.StatusBadGateway, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"delivered": n})
+}
+
+// --- Outbound Notification Channels & Audit Log APIs ---
+
+func (s *Server) handleListNotifications(w http.ResponseWriter, r *http.Request) {
+	channels, err := s.store.ListNotificationChannels(r.Context(), false)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})
+}
+
+func (s *Server) handleUpsertNotification(w http.ResponseWriter, r *http.Request) {
+	var ch db.NotificationChannel
+	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	if strings.TrimSpace(ch.Name) == "" || strings.TrimSpace(ch.Kind) == "" {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "name and kind required"})
+		return
+	}
+	if err := s.store.UpsertNotificationChannel(r.Context(), &ch); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.audit(r, nil, "owner", "notification.upserted", ch.Name, "kind="+ch.Kind)
+	channels, _ := s.store.ListNotificationChannels(r.Context(), false)
+	writeJSON(w, http.StatusOK, map[string]any{"channels": channels})
+}
+
+func (s *Server) handleDeleteNotification(w http.ResponseWriter, r *http.Request) {
+	id, err := uuid.Parse(r.PathValue("id"))
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid channel id"})
+		return
+	}
+	if err := s.store.DeleteNotificationChannel(r.Context(), id); err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	s.audit(r, nil, "owner", "notification.deleted", id.String(), "")
+	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
+}
+
+func (s *Server) handleTestNotification(w http.ResponseWriter, r *http.Request) {
+	var ch db.NotificationChannel
+	if err := json.NewDecoder(r.Body).Decode(&ch); err != nil {
+		writeJSON(w, http.StatusBadRequest, map[string]any{"error": "invalid json"})
+		return
+	}
+	// Resolve masked tokens if testing an existing channel
+	if prev, err := s.store.FindNotificationChannelByName(r.Context(), ch.Name); err == nil && prev != nil {
+		for k, v := range ch.Config {
+			if strings.Contains(v, "••••") {
+				if oldVal, ok := prev.Config[k]; ok {
+					ch.Config[k] = oldVal
+				}
+			}
+		}
+	}
+	if err := s.notifier.SendChannel(r.Context(), ch, "kurokoAI Test Alert", "Your notification channel is connected and working!", ""); err != nil {
+		writeJSON(w, http.StatusOK, map[string]any{"ok": false, "error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true})
+}
+
+func (s *Server) handleListAuditLogs(w http.ResponseWriter, r *http.Request) {
+	limit := 100
+	if l := r.URL.Query().Get("limit"); l != "" {
+		if n, err := strconv.Atoi(l); err == nil && n > 0 {
+			limit = n
+		}
+	}
+	var topicID *uuid.UUID
+	if tid := r.URL.Query().Get("topic_id"); tid != "" {
+		if parsed, err := uuid.Parse(tid); err == nil {
+			topicID = &parsed
+		}
+	}
+	logs, err := s.store.ListAuditLogs(r.Context(), topicID, limit)
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, map[string]any{"error": err.Error()})
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"logs": logs})
+}
+
+func (s *Server) audit(r *http.Request, topicID *uuid.UUID, actor, action, target, detail string) {
+	ip := ""
+	if r != nil {
+		ip = r.Header.Get("X-Forwarded-For")
+		if ip == "" {
+			ip = r.RemoteAddr
+		}
+	}
+	go func() {
+		_ = s.store.AddAuditLog(context.Background(), db.AuditLog{
+			TopicID: topicID,
+			Actor:   actor,
+			Action:  action,
+			Target:  target,
+			Detail:  detail,
+			IP:      ip,
+		})
+	}()
+}
+
 // --- Inbound Webhooks (/hooks/{slug}/{token}) ---
 
 func (s *Server) handleInboundWebhook(w http.ResponseWriter, r *http.Request) {
@@ -115,6 +267,7 @@ func (s *Server) handleInboundWebhook(w http.ResponseWriter, r *http.Request) {
 	}
 	rawBody, _ := io.ReadAll(io.LimitReader(r.Body, 256*1024))
 	_ = s.store.MarkWebhookTriggered(r.Context(), wh.ID)
+	s.audit(r, &t.ID, "webhook", "webhook.triggered", t.Slug+"/"+wh.Name, fmt.Sprintf("bytes=%d", len(rawBody)))
 
 	if wh.ActionType == "app_webhook" {
 		if t.AppStatus != "ready" {
@@ -169,6 +322,7 @@ func (s *Server) handleCreateTopicJob(w http.ResponseWriter, r *http.Request) {
 		CronExpr   string `json:"cron_expr"`
 		ActionType string `json:"action_type"`
 		Payload    string `json:"payload"`
+		NotifyOn   string `json:"notify_on"`
 		Enabled    *bool  `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -198,6 +352,7 @@ func (s *Server) handleCreateTopicJob(w http.ResponseWriter, r *http.Request) {
 		CronExpr:   body.CronExpr,
 		ActionType: body.ActionType,
 		Payload:    body.Payload,
+		NotifyOn:   body.NotifyOn,
 		Enabled:    enabled,
 		NextRunAt:  nextPtr,
 	}
@@ -227,6 +382,7 @@ func (s *Server) handleUpdateTopicJob(w http.ResponseWriter, r *http.Request) {
 		CronExpr   *string `json:"cron_expr"`
 		ActionType *string `json:"action_type"`
 		Payload    *string `json:"payload"`
+		NotifyOn   *string `json:"notify_on"`
 		Enabled    *bool   `json:"enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
@@ -252,6 +408,9 @@ func (s *Server) handleUpdateTopicJob(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Payload != nil {
 		existing.Payload = *body.Payload
+	}
+	if body.NotifyOn != nil {
+		existing.NotifyOn = *body.NotifyOn
 	}
 	if body.Enabled != nil {
 		existing.Enabled = *body.Enabled
@@ -445,6 +604,7 @@ func (s *Server) handleUpsertTopicSecret(w http.ResponseWriter, r *http.Request)
 	}
 	// Stop running app so next request reloads the new SECRET_<KEY> cleanly
 	s.runtime.Stop(t.Slug)
+	s.audit(r, &t.ID, "owner", "secret.upserted", t.Slug, "key="+body.Key)
 	secrets, _ := s.store.ListTopicSecrets(r.Context(), t.ID, false)
 	writeJSON(w, http.StatusOK, map[string]any{"secrets": secrets})
 }
@@ -460,6 +620,7 @@ func (s *Server) handleDeleteTopicSecret(w http.ResponseWriter, r *http.Request)
 		return
 	}
 	s.runtime.Stop(t.Slug)
+	s.audit(r, &t.ID, "owner", "secret.deleted", t.Slug, "key="+key)
 	writeJSON(w, http.StatusOK, map[string]any{"deleted": true})
 }
 
@@ -535,6 +696,11 @@ func (s *Server) handleTopicDBQuery(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.AllowWrite {
 		_ = s.store.NotifyTopicDB(r.Context(), t.AppDBName, "app_updated", "sql_playground")
+		qPreview := body.SQL
+		if len(qPreview) > 200 {
+			qPreview = qPreview[:200] + "..."
+		}
+		s.audit(r, &t.ID, "owner", "db.sql_write", t.AppDBName, qPreview)
 	}
 	writeJSON(w, http.StatusOK, map[string]any{
 		"columns":       cols,

@@ -199,12 +199,14 @@ func (s *Store) Migrate(ctx context.Context) error {
 		cron_expr TEXT NOT NULL,
 		action_type TEXT NOT NULL DEFAULT 'agent_prompt',
 		payload TEXT NOT NULL,
+		notify_on TEXT NOT NULL DEFAULT 'none',
 		enabled BOOLEAN NOT NULL DEFAULT TRUE,
 		last_run_at TIMESTAMPTZ,
 		next_run_at TIMESTAMPTZ,
 		last_status TEXT NOT NULL DEFAULT 'idle',
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
+	ALTER TABLE topic_jobs ADD COLUMN IF NOT EXISTS notify_on TEXT NOT NULL DEFAULT 'none';
 	CREATE INDEX IF NOT EXISTS idx_topic_jobs_topic ON topic_jobs(topic_id, created_at ASC);
 
 	CREATE TABLE IF NOT EXISTS topic_job_runs (
@@ -255,6 +257,27 @@ func (s *Store) Migrate(ctx context.Context) error {
 		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 	);
 	CREATE INDEX IF NOT EXISTS idx_llm_usage_created ON llm_usage(created_at DESC);
+
+	CREATE TABLE IF NOT EXISTS notification_channels (
+		id UUID PRIMARY KEY,
+		name TEXT UNIQUE NOT NULL,
+		kind TEXT NOT NULL,
+		config_enc TEXT NOT NULL,
+		enabled BOOLEAN NOT NULL DEFAULT TRUE,
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+
+	CREATE TABLE IF NOT EXISTS audit_logs (
+		id UUID PRIMARY KEY,
+		topic_id UUID REFERENCES topics(id) ON DELETE SET NULL,
+		actor TEXT NOT NULL DEFAULT 'owner',
+		action TEXT NOT NULL,
+		target TEXT NOT NULL DEFAULT '',
+		detail TEXT NOT NULL DEFAULT '',
+		ip TEXT NOT NULL DEFAULT '',
+		created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+	);
+	CREATE INDEX IF NOT EXISTS idx_audit_logs_created ON audit_logs(created_at DESC);
 	`, vectorCol, vectorCol)
 
 	_, err := s.pool.Exec(ctx, ddl)

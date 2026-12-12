@@ -18,7 +18,7 @@ import (
 
 func (s *Store) ListAllEnabledJobs(ctx context.Context) ([]TopicJob, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, topic_id, name, cron_expr, action_type, payload, enabled, last_run_at, next_run_at, last_status, created_at
+		SELECT id, topic_id, name, cron_expr, action_type, payload, notify_on, enabled, last_run_at, next_run_at, last_status, created_at
 		FROM topic_jobs WHERE enabled = TRUE ORDER BY created_at ASC
 	`)
 	if err != nil {
@@ -30,7 +30,7 @@ func (s *Store) ListAllEnabledJobs(ctx context.Context) ([]TopicJob, error) {
 
 func (s *Store) ListTopicJobs(ctx context.Context, topicID uuid.UUID) ([]TopicJob, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, topic_id, name, cron_expr, action_type, payload, enabled, last_run_at, next_run_at, last_status, created_at
+		SELECT id, topic_id, name, cron_expr, action_type, payload, notify_on, enabled, last_run_at, next_run_at, last_status, created_at
 		FROM topic_jobs WHERE topic_id = $1 ORDER BY created_at ASC
 	`, topicID)
 	if err != nil {
@@ -43,9 +43,9 @@ func (s *Store) ListTopicJobs(ctx context.Context, topicID uuid.UUID) ([]TopicJo
 func (s *Store) GetTopicJob(ctx context.Context, id uuid.UUID) (*TopicJob, error) {
 	var j TopicJob
 	err := s.pool.QueryRow(ctx, `
-		SELECT id, topic_id, name, cron_expr, action_type, payload, enabled, last_run_at, next_run_at, last_status, created_at
+		SELECT id, topic_id, name, cron_expr, action_type, payload, notify_on, enabled, last_run_at, next_run_at, last_status, created_at
 		FROM topic_jobs WHERE id = $1
-	`, id).Scan(&j.ID, &j.TopicID, &j.Name, &j.CronExpr, &j.ActionType, &j.Payload, &j.Enabled, &j.LastRunAt, &j.NextRunAt, &j.LastStatus, &j.CreatedAt)
+	`, id).Scan(&j.ID, &j.TopicID, &j.Name, &j.CronExpr, &j.ActionType, &j.Payload, &j.NotifyOn, &j.Enabled, &j.LastRunAt, &j.NextRunAt, &j.LastStatus, &j.CreatedAt)
 	if err != nil {
 		return nil, err
 	}
@@ -59,19 +59,25 @@ func (s *Store) CreateTopicJob(ctx context.Context, j *TopicJob) error {
 	if j.ActionType == "" {
 		j.ActionType = "agent_prompt"
 	}
+	if j.NotifyOn == "" {
+		j.NotifyOn = "none"
+	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO topic_jobs (id, topic_id, name, cron_expr, action_type, payload, enabled, next_run_at)
-		VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+		INSERT INTO topic_jobs (id, topic_id, name, cron_expr, action_type, payload, notify_on, enabled, next_run_at)
+		VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
 		RETURNING last_status, created_at
-	`, j.ID, j.TopicID, j.Name, j.CronExpr, j.ActionType, j.Payload, j.Enabled, j.NextRunAt).Scan(&j.LastStatus, &j.CreatedAt)
+	`, j.ID, j.TopicID, j.Name, j.CronExpr, j.ActionType, j.Payload, j.NotifyOn, j.Enabled, j.NextRunAt).Scan(&j.LastStatus, &j.CreatedAt)
 }
 
 func (s *Store) UpdateTopicJob(ctx context.Context, j *TopicJob) error {
+	if j.NotifyOn == "" {
+		j.NotifyOn = "none"
+	}
 	_, err := s.pool.Exec(ctx, `
 		UPDATE topic_jobs
-		SET name = $2, cron_expr = $3, action_type = $4, payload = $5, enabled = $6, next_run_at = $7
+		SET name = $2, cron_expr = $3, action_type = $4, payload = $5, notify_on = $6, enabled = $7, next_run_at = $8
 		WHERE id = $1
-	`, j.ID, j.Name, j.CronExpr, j.ActionType, j.Payload, j.Enabled, j.NextRunAt)
+	`, j.ID, j.Name, j.CronExpr, j.ActionType, j.Payload, j.NotifyOn, j.Enabled, j.NextRunAt)
 	return err
 }
 
@@ -148,7 +154,7 @@ func scanJobs(rows pgx.Rows) ([]TopicJob, error) {
 	var out []TopicJob
 	for rows.Next() {
 		var j TopicJob
-		if err := rows.Scan(&j.ID, &j.TopicID, &j.Name, &j.CronExpr, &j.ActionType, &j.Payload, &j.Enabled, &j.LastRunAt, &j.NextRunAt, &j.LastStatus, &j.CreatedAt); err != nil {
+		if err := rows.Scan(&j.ID, &j.TopicID, &j.Name, &j.CronExpr, &j.ActionType, &j.Payload, &j.NotifyOn, &j.Enabled, &j.LastRunAt, &j.NextRunAt, &j.LastStatus, &j.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, j)
@@ -499,4 +505,157 @@ func (s *Store) ExportTopicData(ctx context.Context, dbName, format, schemaName,
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
 	return enc.Encode(bundle)
+}
+
+// --- Outbound Notification Channels (AES-GCM Encrypted) ---
+
+func (s *Store) UpsertNotificationChannel(ctx context.Context, ch *NotificationChannel) error {
+	if ch.ID == uuid.Nil {
+		ch.ID = uuid.New()
+	}
+	if ch.Config == nil {
+		ch.Config = map[string]string{}
+	}
+	// Preserve previously saved masked secret fields if user didn't retype them
+	if prev, err := s.FindNotificationChannelByName(ctx, ch.Name); err == nil && prev != nil {
+		for k, v := range ch.Config {
+			if strings.Contains(v, "••••") {
+				if oldVal, ok := prev.Config[k]; ok {
+					ch.Config[k] = oldVal
+				}
+			}
+		}
+	}
+	rawCfg, err := json.Marshal(ch.Config)
+	if err != nil {
+		return err
+	}
+	encCfg, err := encryptSecret(s.encryptionKey(), string(rawCfg))
+	if err != nil {
+		return err
+	}
+	return s.pool.QueryRow(ctx, `
+		INSERT INTO notification_channels (id, name, kind, config_enc, enabled)
+		VALUES ($1, $2, $3, $4, $5)
+		ON CONFLICT (name) DO UPDATE
+		SET kind = EXCLUDED.kind, config_enc = EXCLUDED.config_enc, enabled = EXCLUDED.enabled
+		RETURNING id, created_at
+	`, ch.ID, ch.Name, ch.Kind, encCfg, ch.Enabled).Scan(&ch.ID, &ch.CreatedAt)
+}
+
+func (s *Store) FindNotificationChannelByName(ctx context.Context, name string) (*NotificationChannel, error) {
+	var ch NotificationChannel
+	var encCfg string
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, name, kind, config_enc, enabled, created_at
+		FROM notification_channels WHERE name = $1
+	`, name).Scan(&ch.ID, &ch.Name, &ch.Kind, &encCfg, &ch.Enabled, &ch.CreatedAt)
+	if err != nil {
+		return nil, err
+	}
+	if dec, err := decryptSecret(s.encryptionKey(), encCfg); err == nil {
+		_ = json.Unmarshal([]byte(dec), &ch.Config)
+	}
+	if ch.Config == nil {
+		ch.Config = map[string]string{}
+	}
+	return &ch, nil
+}
+
+func (s *Store) ListNotificationChannels(ctx context.Context, decrypt bool) ([]NotificationChannel, error) {
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, name, kind, config_enc, enabled, created_at
+		FROM notification_channels ORDER BY created_at ASC
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	key := s.encryptionKey()
+	var out []NotificationChannel
+	for rows.Next() {
+		var ch NotificationChannel
+		var encCfg string
+		if err := rows.Scan(&ch.ID, &ch.Name, &ch.Kind, &encCfg, &ch.Enabled, &ch.CreatedAt); err != nil {
+			return nil, err
+		}
+		cfgMap := map[string]string{}
+		if dec, err := decryptSecret(key, encCfg); err == nil {
+			_ = json.Unmarshal([]byte(dec), &cfgMap)
+		}
+		if !decrypt {
+			for k, v := range cfgMap {
+				lk := strings.ToLower(k)
+				if strings.Contains(lk, "token") || strings.Contains(lk, "secret") || strings.Contains(lk, "webhook") || strings.Contains(lk, "password") {
+					cfgMap[k] = config.MaskSecret(v)
+				}
+			}
+		}
+		ch.Config = cfgMap
+		out = append(out, ch)
+	}
+	if out == nil {
+		out = []NotificationChannel{}
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteNotificationChannel(ctx context.Context, id uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM notification_channels WHERE id = $1`, id)
+	return err
+}
+
+// --- Security Audit Log ---
+
+func (s *Store) AddAuditLog(ctx context.Context, entry AuditLog) error {
+	if entry.ID == uuid.Nil {
+		entry.ID = uuid.New()
+	}
+	if entry.Actor == "" {
+		entry.Actor = "owner"
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO audit_logs (id, topic_id, actor, action, target, detail, ip)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
+	`, entry.ID, entry.TopicID, entry.Actor, entry.Action, entry.Target, entry.Detail, entry.IP)
+	return err
+}
+
+func (s *Store) ListAuditLogs(ctx context.Context, topicID *uuid.UUID, limit int) ([]AuditLog, error) {
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
+	var (
+		rows pgx.Rows
+		err  error
+	)
+	if topicID != nil {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, topic_id, actor, action, target, detail, ip, created_at
+			FROM audit_logs WHERE topic_id = $1 ORDER BY created_at DESC LIMIT $2
+		`, *topicID, limit)
+	} else {
+		rows, err = s.pool.Query(ctx, `
+			SELECT id, topic_id, actor, action, target, detail, ip, created_at
+			FROM audit_logs ORDER BY created_at DESC LIMIT $1
+		`, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []AuditLog
+	for rows.Next() {
+		var a AuditLog
+		if err := rows.Scan(&a.ID, &a.TopicID, &a.Actor, &a.Action, &a.Target, &a.Detail, &a.IP, &a.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, a)
+	}
+	if out == nil {
+		out = []AuditLog{}
+	}
+	return out, rows.Err()
 }

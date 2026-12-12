@@ -3,7 +3,7 @@ package scheduler
 import "testing"
 
 func TestValidateExpr(t *testing.T) {
-	s := New(nil, nil, nil)
+	s := New(nil, nil, nil, nil)
 	valid := []string{
 		"0 9 * * *",
 		"*/15 * * * *",

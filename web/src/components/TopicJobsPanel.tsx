@@ -21,6 +21,7 @@ export function TopicJobsPanel({ topic }: { topic: Topic }) {
   const [name, setName] = useState("");
   const [cronExpr, setCronExpr] = useState("0 9 * * *");
   const [actionType, setActionType] = useState<"agent_prompt" | "app_webhook">("agent_prompt");
+  const [notifyOn, setNotifyOn] = useState<"none" | "error" | "always">("error");
   const [payload, setPayload] = useState("");
   const [creating, setCreating] = useState(false);
 
@@ -53,6 +54,7 @@ export function TopicJobsPanel({ topic }: { topic: Topic }) {
         cron_expr: cronExpr.trim(),
         action_type: actionType,
         payload: payload.trim(),
+        notify_on: notifyOn,
       });
       setName("");
       setPayload("");
@@ -112,9 +114,9 @@ export function TopicJobsPanel({ topic }: { topic: Topic }) {
         onSubmit={handleCreate}
         className="rounded-xl border border-slate-200 bg-slate-50/70 p-3.5 space-y-3"
       >
-        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
           <Input
-            placeholder="Job Name (e.g. Weekly Spending Digest)"
+            placeholder="Job Name (e.g. Weekly Digest)"
             value={name}
             onChange={(e) => setName(e.target.value)}
           />
@@ -127,6 +129,17 @@ export function TopicJobsPanel({ topic }: { topic: Topic }) {
           >
             <option value="agent_prompt">Run AI Agent Prompt</option>
             <option value="app_webhook">Call Topic App Route (POST)</option>
+          </select>
+          <select
+            className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-sm"
+            value={notifyOn}
+            onChange={(e) =>
+              setNotifyOn(e.target.value as "none" | "error" | "always")
+            }
+          >
+            <option value="error">Notify: On Error</option>
+            <option value="always">Notify: Always</option>
+            <option value="none">Notify: Off</option>
           </select>
         </div>
 

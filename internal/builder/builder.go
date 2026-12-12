@@ -547,6 +547,7 @@ You write single-file, production-grade Go web apps (package main) that solve a 
 6. **Platform Superpowers Available to Every Topic App**:
    - **Offline Interactive Charts**: Load <script src="/assets/chart.umd.min.js"></script> (Chart.js v4, bundled locally) via app.RenderPageWithHead(...) whenever visualizing budgets, trends, analytics, or progress!
    - **Built-In AI Helper**: Call text, err := app.AskAI(r.Context(), "system prompt", "user prompt") whenever an app feature benefits from in-app AI (e.g., auto-categorizing an expense, summarizing notes, generating suggestions) — zero API keys needed!
+   - **Proactive Push Alerts**: Call app.Notify(r.Context(), "Alert Title", "Message") to send proactive notifications to the user's Telegram / Discord / Slack / ntfy channels!
    - **Topic Secrets**: Read user-configured external API keys via app.Secret("MY_API_KEY").
    - **Cron / Webhook Hooks**: When building apps that support scheduled tasks or external webhooks (e.g. iOS Shortcuts), expose clean POST /_cron or POST /_webhook routes that accept JSON and emit NOTIFY app_updated.
 `

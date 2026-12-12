@@ -9,12 +9,14 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/kevindiu/kurokoAI/internal/builder"
 	"github.com/kevindiu/kurokoAI/internal/config"
 	"github.com/kevindiu/kurokoAI/internal/db"
 	"github.com/kevindiu/kurokoAI/internal/harness"
 	"github.com/kevindiu/kurokoAI/internal/llm"
 	mcpclient "github.com/kevindiu/kurokoAI/internal/mcp"
+	"github.com/kevindiu/kurokoAI/internal/notify"
 	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
 	"github.com/kevindiu/kurokoAI/internal/scheduler"
 	"github.com/kevindiu/kurokoAI/internal/server"
@@ -68,14 +70,32 @@ func main() {
 		mcpMgr.Sync(ctx, mcpServers)
 	}
 
+	notifier := notify.NewDispatcher(cfg, store)
+
 	procMgr := appruntime.NewManager(cfg, store)
+	procMgr.SetCircuitTrippedHook(func(slug string, crashCount int) {
+		bgCtx := context.Background()
+		var tid *uuid.UUID
+		if t, err := store.GetTopicBySlug(bgCtx, slug); err == nil {
+			id := t.ID
+			tid = &id
+		}
+		_ = store.AddAuditLog(bgCtx, db.AuditLog{
+			TopicID: tid,
+			Actor:   "system",
+			Action:  "runtime.circuit_tripped",
+			Target:  slug,
+			Detail:  "app crashed 3+ times in 60s; paused to protect host",
+		})
+		_, _ = notifier.SendAll(bgCtx, "Crash-Loop Alert: "+slug, "Topic app crashed 3 times within 60 seconds and was automatically paused.", "/apps/"+slug+"/")
+	})
 	defer procMgr.StopAll()
 
 	topicRouter := topic.NewRouter(store, llmRouter)
 	appBuilder := builder.New(cfg, store, llmRouter, procMgr)
-	agentHarness := harness.New(cfg, store, llmRouter, topicRouter, appBuilder, procMgr, mcpMgr)
+	agentHarness := harness.New(cfg, store, llmRouter, topicRouter, appBuilder, procMgr, mcpMgr, notifier)
 
-	sched := scheduler.New(store, agentHarness, procMgr)
+	sched := scheduler.New(store, agentHarness, procMgr, notifier)
 	agentHarness.SetJobsChangedHook(func(c context.Context) {
 		_ = sched.Reload(c)
 	})
@@ -84,7 +104,7 @@ func main() {
 	}
 	defer sched.Stop()
 
-	srv := server.New(cfg, store, llmRouter, agentHarness, appBuilder, procMgr, mcpMgr, sched)
+	srv := server.New(cfg, store, llmRouter, agentHarness, appBuilder, procMgr, mcpMgr, sched, notifier)
 
 	httpServer := &http.Server{
 		Addr:              ":" + cfg.Port,

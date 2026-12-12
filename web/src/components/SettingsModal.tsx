@@ -1,13 +1,15 @@
 import { useEffect, useState } from "react";
 import {
   api,
+  type AuditLog,
   type MCPServer,
+  type NotificationChannel,
   type ProviderConfig,
   type RuntimeSettings,
   type UsageSummary,
 } from "@/lib/api";
 import { Badge, Button, Input, Modal } from "@/components/ui/primitives";
-import { Check, Loader2, Plus, Trash2, Plug } from "lucide-react";
+import { Bell, Check, Loader2, Plus, ShieldCheck, Trash2, Plug } from "lucide-react";
 
 export function SettingsModal({
   open,
@@ -18,9 +20,20 @@ export function SettingsModal({
   onClose: () => void;
   onSaved?: (s: RuntimeSettings) => void;
 }) {
-  const [tab, setTab] = useState<"providers" | "routing" | "mcp" | "usage">("providers");
+  const [tab, setTab] = useState<
+    "providers" | "routing" | "mcp" | "notifications" | "usage" | "audit"
+  >("providers");
   const [settings, setSettings] = useState<RuntimeSettings | null>(null);
   const [usage, setUsage] = useState<UsageSummary | null>(null);
+  const [channels, setChannels] = useState<NotificationChannel[]>([]);
+  const [auditLogs, setAuditLogs] = useState<AuditLog[]>([]);
+  const [newChannel, setNewChannel] = useState<NotificationChannel>({
+    name: "",
+    kind: "telegram",
+    config: {},
+    enabled: true,
+  });
+  const [notifTestMsg, setNotifTestMsg] = useState<Record<string, string>>({});
   const [saving, setSaving] = useState(false);
   const [testingId, setTestingId] = useState<string | null>(null);
   const [testResult, setTestResult] = useState<Record<string, { ok: boolean; msg: string }>>({});
@@ -51,6 +64,14 @@ export function SettingsModal({
     api
       .getUsage(30)
       .then((r) => setUsage(r.usage))
+      .catch(() => {});
+    api
+      .listNotifications()
+      .then((r) => setChannels(r.channels))
+      .catch(() => {});
+    api
+      .listAuditLogs(100)
+      .then((r) => setAuditLogs(r.logs))
       .catch(() => {});
   }, [open]);
 
@@ -163,13 +184,15 @@ export function SettingsModal({
       title="Settings"
       description="Configure AI models, role routing, and external MCP tool servers."
     >
-      <div className="flex gap-2 border-b border-slate-200 pb-3 mb-5">
+      <div className="flex flex-wrap gap-1.5 border-b border-slate-200 pb-3 mb-5">
         {(
           [
             ["providers", "AI Providers"],
             ["routing", "Model Routing"],
-            ["mcp", `MCP Tools (${mcpTools.length})`],
+            ["mcp", `MCP (${mcpTools.length})`],
+            ["notifications", `Alerts (${channels.length})`],
             ["usage", "Usage & Cost"],
+            ["audit", "Audit Log"],
           ] as const
         ).map(([k, label]) => (
           <button
@@ -461,6 +484,210 @@ export function SettingsModal({
                   </Badge>
                 ))}
               </div>
+            </div>
+          )}
+        </div>
+      )}
+
+      {tab === "notifications" && (
+        <div className="space-y-4">
+          <div className="rounded-xl border border-slate-200 bg-slate-50/60 p-4 space-y-3">
+            <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+              <Bell className="h-4 w-4 text-blue-600" /> Add Outbound Notification Channel
+            </h3>
+            <p className="text-xs text-slate-500">
+              Used by Cron Jobs, Crash-Loop Alerts, AI <code className="font-mono">send_notification</code>, and Topic Apps calling <code className="font-mono">app.Notify()</code>.
+            </p>
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+              <Input
+                placeholder="Channel Name (e.g. My Telegram)"
+                value={newChannel.name}
+                onChange={(e) => setNewChannel({ ...newChannel, name: e.target.value })}
+              />
+              <select
+                className="h-9 rounded-lg border border-slate-200 bg-white px-3 text-sm"
+                value={newChannel.kind}
+                onChange={(e) =>
+                  setNewChannel({
+                    ...newChannel,
+                    kind: e.target.value as NotificationChannel["kind"],
+                    config: {},
+                  })
+                }
+              >
+                <option value="telegram">Telegram Bot</option>
+                <option value="discord">Discord Webhook</option>
+                <option value="slack">Slack Incoming Webhook</option>
+                <option value="ntfy">ntfy.sh Topic</option>
+                <option value="webhook">Generic JSON Webhook</option>
+              </select>
+            </div>
+
+            {newChannel.kind === "telegram" && (
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                <Input
+                  type="password"
+                  placeholder="Bot Token (from @BotFather)"
+                  value={newChannel.config.bot_token || ""}
+                  onChange={(e) =>
+                    setNewChannel({
+                      ...newChannel,
+                      config: { ...newChannel.config, bot_token: e.target.value },
+                    })
+                  }
+                />
+                <Input
+                  placeholder="Chat ID (e.g. 123456789)"
+                  value={newChannel.config.chat_id || ""}
+                  onChange={(e) =>
+                    setNewChannel({
+                      ...newChannel,
+                      config: { ...newChannel.config, chat_id: e.target.value },
+                    })
+                  }
+                />
+              </div>
+            )}
+
+            {(newChannel.kind === "discord" ||
+              newChannel.kind === "slack" ||
+              newChannel.kind === "webhook") && (
+              <Input
+                type="password"
+                placeholder="Webhook URL (https://...)"
+                value={newChannel.config.webhook_url || ""}
+                onChange={(e) =>
+                  setNewChannel({
+                    ...newChannel,
+                    config: { ...newChannel.config, webhook_url: e.target.value },
+                  })
+                }
+              />
+            )}
+
+            {newChannel.kind === "ntfy" && (
+              <Input
+                placeholder="ntfy Topic URL (e.g. https://ntfy.sh/my-private-topic)"
+                value={newChannel.config.topic_url || ""}
+                onChange={(e) =>
+                  setNewChannel({
+                    ...newChannel,
+                    config: { ...newChannel.config, topic_url: e.target.value },
+                  })
+                }
+              />
+            )}
+
+            <Button
+              size="sm"
+              onClick={async () => {
+                if (!newChannel.name.trim()) return;
+                const res = await api.saveNotification(newChannel);
+                setChannels(res.channels);
+                setNewChannel({ name: "", kind: "telegram", config: {}, enabled: true });
+              }}
+            >
+              <Plus className="h-3.5 w-3.5" /> Save Channel
+            </Button>
+          </div>
+
+          <div className="space-y-2">
+            {channels.length === 0 ? (
+              <p className="text-sm text-slate-400 text-center py-4">
+                No notification channels configured yet.
+              </p>
+            ) : (
+              channels.map((ch) => (
+                <div
+                  key={ch.id || ch.name}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 px-4 py-3 text-xs"
+                >
+                  <div>
+                    <span className="font-semibold text-sm text-slate-900">{ch.name}</span>{" "}
+                    <Badge variant="blue">{ch.kind}</Badge>
+                    {notifTestMsg[ch.name] && (
+                      <span className="ml-2 text-emerald-600">{notifTestMsg[ch.name]}</span>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-1.5">
+                    <Button
+                      variant="outline"
+                      size="sm"
+                      onClick={async () => {
+                        const r = await api.testNotification(ch);
+                        setNotifTestMsg((prev) => ({
+                          ...prev,
+                          [ch.name]: r.ok ? "Sent!" : r.error || "Failed",
+                        }));
+                      }}
+                    >
+                      Send Test
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="icon"
+                      onClick={async () => {
+                        if (!ch.id) return;
+                        await api.deleteNotification(ch.id);
+                        const r = await api.listNotifications();
+                        setChannels(r.channels);
+                      }}
+                    >
+                      <Trash2 className="h-4 w-4 text-red-500" />
+                    </Button>
+                  </div>
+                </div>
+              ))
+            )}
+          </div>
+        </div>
+      )}
+
+      {tab === "audit" && (
+        <div className="space-y-3">
+          <div className="flex items-center justify-between">
+            <h3 className="text-sm font-semibold text-slate-800 flex items-center gap-2">
+              <ShieldCheck className="h-4 w-4 text-emerald-600" /> Security Audit Trail
+            </h3>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => api.listAuditLogs(100).then((r) => setAuditLogs(r.logs))}
+            >
+              Refresh
+            </Button>
+          </div>
+          {auditLogs.length === 0 ? (
+            <p className="text-sm text-slate-400 text-center py-6">
+              No security events recorded yet.
+            </p>
+          ) : (
+            <div className="space-y-1.5 max-h-[50vh] overflow-y-auto">
+              {auditLogs.map((a) => (
+                <div
+                  key={a.id}
+                  className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 px-3 py-2 text-xs"
+                >
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge
+                      variant={
+                        a.action.includes("failed") ||
+                        a.action.includes("circuit") ||
+                        a.action.includes("denied")
+                          ? "warn"
+                          : "default"
+                      }
+                    >
+                      {a.action}
+                    </Badge>
+                    <span className="font-mono text-slate-800">{a.target}</span>
+                    {a.detail && <span className="text-slate-500">{a.detail}</span>}
+                  </div>
+                  <div className="text-[11px] text-slate-400 font-mono">
+                    {a.actor} · {new Date(a.created_at).toLocaleString()}
+                  </div>
+                </div>
+              ))}
             </div>
           )}
         </div>

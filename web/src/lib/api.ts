@@ -127,6 +127,7 @@ export interface TopicJob {
   cron_expr: string;
   action_type: "agent_prompt" | "app_webhook";
   payload: string;
+  notify_on?: "none" | "error" | "always";
   enabled: boolean;
   last_run_at?: string;
   next_run_at?: string;
@@ -157,8 +158,31 @@ export interface ProcessStats {
   pid?: number;
   uptime_seconds: number;
   rss_kb: number;
+  mem_limit?: string;
   cold_starts: number;
+  crash_count?: number;
+  circuit_open?: boolean;
   last_used?: string;
+}
+
+export interface NotificationChannel {
+  id?: string;
+  name: string;
+  kind: "telegram" | "discord" | "slack" | "ntfy" | "webhook";
+  config: Record<string, string>;
+  enabled: boolean;
+  created_at?: string;
+}
+
+export interface AuditLog {
+  id: string;
+  topic_id?: string;
+  actor: string;
+  action: string;
+  target: string;
+  detail: string;
+  ip: string;
+  created_at: string;
 }
 
 export interface TopicSecret {
@@ -356,6 +380,7 @@ export const api = {
       cron_expr: string;
       action_type: "agent_prompt" | "app_webhook";
       payload: string;
+      notify_on?: "none" | "error" | "always";
     }
   ) =>
     reqJSON<{ job: TopicJob }>(`/api/topics/${topicId}/jobs`, {
@@ -436,6 +461,24 @@ export const api = {
     reqJSON<{ usage: UsageSummary; days: number }>(
       `/api/usage?days=${days}${topicId ? `&topic_id=${topicId}` : ""}`
     ),
+
+  // Outbound Notification Channels & Security Audit Log
+  listNotifications: () =>
+    reqJSON<{ channels: NotificationChannel[] }>("/api/notifications"),
+  saveNotification: (channel: NotificationChannel) =>
+    reqJSON<{ channels: NotificationChannel[] }>("/api/notifications", {
+      method: "POST",
+      body: JSON.stringify(channel),
+    }),
+  deleteNotification: (id: string) =>
+    reqJSON(`/api/notifications/${id}`, { method: "DELETE" }),
+  testNotification: (channel: NotificationChannel) =>
+    reqJSON<{ ok: boolean; error?: string }>("/api/notifications/test", {
+      method: "POST",
+      body: JSON.stringify(channel),
+    }),
+  listAuditLogs: (limit = 100) =>
+    reqJSON<{ logs: AuditLog[] }>(`/api/audit?limit=${limit}`),
 };
 
 export async function streamAGUIChat(

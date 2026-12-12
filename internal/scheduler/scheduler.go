@@ -11,6 +11,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/kevindiu/kurokoAI/internal/db"
 	"github.com/kevindiu/kurokoAI/internal/harness"
+	"github.com/kevindiu/kurokoAI/internal/notify"
 	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
 	"github.com/robfig/cron/v3"
 )
@@ -18,10 +19,11 @@ import (
 // Scheduler manages per-topic Cron Jobs backed by PostgreSQL, supporting both
 // `agent_prompt` (headless Harness turn) and `app_webhook` (HTTP call to the Topic's Go App).
 type Scheduler struct {
-	store   *db.Store
-	harness *harness.Harness
-	runtime *appruntime.Manager
-	parser  cron.Parser
+	store    *db.Store
+	harness  *harness.Harness
+	runtime  *appruntime.Manager
+	notifier *notify.Dispatcher
+	parser   cron.Parser
 
 	mu      sync.Mutex
 	cron    *cron.Cron
@@ -29,16 +31,17 @@ type Scheduler struct {
 	running map[uuid.UUID]bool
 }
 
-func New(store *db.Store, h *harness.Harness, rt *appruntime.Manager) *Scheduler {
+func New(store *db.Store, h *harness.Harness, rt *appruntime.Manager, notifier *notify.Dispatcher) *Scheduler {
 	parser := cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 	return &Scheduler{
-		store:   store,
-		harness: h,
-		runtime: rt,
-		parser:  parser,
-		cron:    cron.New(cron.WithParser(parser)),
-		entries: make(map[uuid.UUID]cron.EntryID),
-		running: make(map[uuid.UUID]bool),
+		store:    store,
+		harness:  h,
+		runtime:  rt,
+		notifier: notifier,
+		parser:   parser,
+		cron:     cron.New(cron.WithParser(parser)),
+		entries:  make(map[uuid.UUID]cron.EntryID),
+		running:  make(map[uuid.UUID]bool),
 	}
 }
 
@@ -200,5 +203,20 @@ func (s *Scheduler) ExecuteJob(ctx context.Context, jobID uuid.UUID) (*db.TopicJ
 	run.Output = output
 	run.DurationMs = durationMs
 	run.FinishedAt = &now
+
+	// Proactive Cron Notification (notify_on: "always" or "error")
+	if s.notifier != nil && (job.NotifyOn == "always" || (job.NotifyOn == "error" && status == "error")) {
+		link := ""
+		if topic.AppStatus == "ready" {
+			link = "/apps/" + topic.Slug + "/"
+		}
+		preview := output
+		if len(preview) > 500 {
+			preview = preview[:500] + "..."
+		}
+		title := fmt.Sprintf("[%s] %s (%s)", topic.Title, job.Name, status)
+		_, _ = s.notifier.SendAll(context.Background(), title, preview, link)
+	}
+
 	return run, execErr
 }

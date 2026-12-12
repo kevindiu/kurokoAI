@@ -122,6 +122,7 @@ type TopicJob struct {
 	CronExpr   string     `json:"cron_expr"`
 	ActionType string     `json:"action_type"` // agent_prompt, app_webhook
 	Payload    string     `json:"payload"`     // prompt text or relative app route (e.g. /_cron/sync)
+	NotifyOn   string     `json:"notify_on"`   // none, error, always
 	Enabled    bool       `json:"enabled"`
 	LastRunAt  *time.Time `json:"last_run_at,omitempty"`
 	NextRunAt  *time.Time `json:"next_run_at,omitempty"`
@@ -204,4 +205,26 @@ type TopicUsageRow struct {
 	PromptTokens     int64   `json:"prompt_tokens"`
 	CompletionTokens int64   `json:"completion_tokens"`
 	EstCostUSD       float64 `json:"est_cost_usd"`
+}
+
+// NotificationChannel configures an outbound push channel (Telegram, Discord, Slack, ntfy, or Webhook).
+type NotificationChannel struct {
+	ID        uuid.UUID         `json:"id"`
+	Name      string            `json:"name"`
+	Kind      string            `json:"kind"` // telegram, discord, slack, ntfy, webhook
+	Config    map[string]string `json:"config"`
+	Enabled   bool              `json:"enabled"`
+	CreatedAt time.Time         `json:"created_at"`
+}
+
+// AuditLog records security-sensitive actions across the personal kurokoAI instance.
+type AuditLog struct {
+	ID        uuid.UUID  `json:"id"`
+	TopicID   *uuid.UUID `json:"topic_id,omitempty"`
+	Actor     string     `json:"actor"` // owner, app:<slug>, webhook, system
+	Action    string     `json:"action"`
+	Target    string     `json:"target"`
+	Detail    string     `json:"detail"`
+	IP        string     `json:"ip"`
+	CreatedAt time.Time  `json:"created_at"`
 }

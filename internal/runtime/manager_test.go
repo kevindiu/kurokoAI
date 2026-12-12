@@ -78,3 +78,49 @@ func TestServeSubPath_PathScopedCSPAndStripPrefix(t *testing.T) {
 		t.Fatalf("expected path-scoped form-action in CSP, got: %q", csp)
 	}
 }
+
+func TestCrashLoopCircuitBreaker(t *testing.T) {
+	trippedCh := make(chan int, 1)
+	mgr := &Manager{
+		cfg:         &config.Config{AppMemLimit: "128MiB"},
+		procs:       map[string]*managedProc{},
+		coldStarts:  map[string]int64{},
+		crashes:     map[string][]time.Time{},
+		circuitOpen: map[string]bool{},
+		stopping:    map[string]bool{},
+		locks:       map[string]*sync.Mutex{},
+		stopCh:      make(chan struct{}),
+	}
+	mgr.SetCircuitTrippedHook(func(slug string, count int) {
+		trippedCh <- count
+	})
+
+	if tripped, _ := mgr.recordUnexpectedExit("bad-app"); tripped {
+		t.Fatal("should not trip on 1st crash")
+	}
+	if tripped, _ := mgr.recordUnexpectedExit("bad-app"); tripped {
+		t.Fatal("should not trip on 2nd crash")
+	}
+	if tripped, count := mgr.recordUnexpectedExit("bad-app"); !tripped || count != 3 {
+		t.Fatalf("expected trip on 3rd crash, got tripped=%v count=%d", tripped, count)
+	}
+	if !mgr.Status("bad-app").CircuitOpen {
+		t.Fatal("expected Status().CircuitOpen to be true")
+	}
+	if _, err := mgr.EnsureRunning(t.Context(), &db.Topic{Slug: "bad-app"}); err != ErrCircuitOpen {
+		t.Fatalf("expected ErrCircuitOpen, got %v", err)
+	}
+	select {
+	case cnt := <-trippedCh:
+		if cnt != 3 {
+			t.Fatalf("expected hook crash count 3, got %d", cnt)
+		}
+	case <-time.After(time.Second):
+		t.Fatal("expected circuit tripped hook to fire")
+	}
+
+	mgr.ResetCircuit("bad-app")
+	if mgr.Status("bad-app").CircuitOpen {
+		t.Fatal("expected circuit breaker to be closed after ResetCircuit")
+	}
+}

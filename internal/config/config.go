@@ -18,6 +18,7 @@ type Config struct {
 	Password       string
 	PublicBaseURL  string
 	AppIdleTimeout time.Duration
+	AppMemLimit    string
 	OfflineBuild   bool
 	// Bootstrap provider keys from env (used as defaults until overridden in DB settings)
 	OpenAIKey      string
@@ -70,6 +71,7 @@ func Load() (*Config, error) {
 		Password:       os.Getenv("KUROKO_PASSWORD"),
 		PublicBaseURL:  os.Getenv("PUBLIC_BASE_URL"),
 		AppIdleTimeout: time.Duration(idleMinutes) * time.Minute,
+		AppMemLimit:    getEnv("APP_MEM_LIMIT", "128MiB"),
 		OfflineBuild:   offlineBuild,
 		OpenAIKey:      os.Getenv("OPENAI_API_KEY"),
 		AnthropicKey:   os.Getenv("ANTHROPIC_API_KEY"),

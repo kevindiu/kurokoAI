@@ -113,3 +113,38 @@ func (a *App) AskAI(ctx context.Context, systemPrompt, userPrompt string) (strin
 	}
 	return out.Text, nil
 }
+
+// Notify pushes a proactive alert (Telegram, Discord, Slack, ntfy, or Webhook) to the user
+// via the harness's configured Notification Channels, automatically attaching this app's URL.
+func (a *App) Notify(ctx context.Context, title, message string) error {
+	if a.harnessInternalURL == "" || a.appSlug == "" {
+		return fmt.Errorf("harness internal notify RPC unavailable")
+	}
+	payload, err := json.Marshal(map[string]string{
+		"slug":    a.appSlug,
+		"title":   title,
+		"message": message,
+	})
+	if err != nil {
+		return err
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, a.harnessInternalURL+"/internal/notify", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-App-Token", a.appToken)
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1024))
+		return fmt.Errorf("notify RPC status %d: %s", resp.StatusCode, string(raw))
+	}
+	return nil
+}

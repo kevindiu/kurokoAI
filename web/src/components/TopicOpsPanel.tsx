@@ -210,9 +210,22 @@ export function RuntimeLogsPanel({ topic }: { topic: Topic }) {
 
   return (
     <div className="flex h-full flex-col overflow-hidden">
+      {stats?.circuit_open && (
+        <div className="flex flex-wrap items-center justify-between gap-2 bg-red-50 border-b border-red-200 px-4 py-2.5 text-xs text-red-800">
+          <span>
+            <strong>Crash-Loop Circuit Breaker Tripped</strong> ({stats.crash_count} crashes in 60s). App auto-restart paused to protect host.
+          </span>
+          <Button size="sm" variant="destructive" disabled={busy} onClick={handleRestart}>
+            Reset &amp; Restart
+          </Button>
+        </div>
+      )}
+
       <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-200 px-4 py-2.5 bg-slate-50/70">
         <div className="flex flex-wrap items-center gap-2 text-xs">
-          {stats?.running ? (
+          {stats?.circuit_open ? (
+            <Badge variant="warn">Circuit Open</Badge>
+          ) : stats?.running ? (
             <Badge variant="success">Running (PID {stats.pid})</Badge>
           ) : (
             <Badge>Sleeping (0 MB)</Badge>
@@ -220,7 +233,7 @@ export function RuntimeLogsPanel({ topic }: { topic: Topic }) {
           {stats?.running && (
             <>
               <span className="text-slate-600">
-                RAM: <strong>{(stats.rss_kb / 1024).toFixed(1)} MB</strong>
+                RAM: <strong>{(stats.rss_kb / 1024).toFixed(1)} MB</strong> / {stats.mem_limit || "128MiB"}
               </span>
               <span className="text-slate-600">
                 Uptime: <strong>{stats.uptime_seconds}s</strong>

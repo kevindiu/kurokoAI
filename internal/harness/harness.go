@@ -18,6 +18,7 @@ import (
 	"github.com/kevindiu/kurokoAI/internal/db"
 	"github.com/kevindiu/kurokoAI/internal/llm"
 	mcpclient "github.com/kevindiu/kurokoAI/internal/mcp"
+	"github.com/kevindiu/kurokoAI/internal/notify"
 	appruntime "github.com/kevindiu/kurokoAI/internal/runtime"
 	"github.com/kevindiu/kurokoAI/internal/topic"
 )
@@ -45,6 +46,7 @@ type Harness struct {
 	builder       *builder.Builder
 	runtime       *appruntime.Manager
 	mcp           *mcpclient.Manager
+	notifier      *notify.Dispatcher
 	approvals     *ApprovalBroker
 	onJobsChanged func(ctx context.Context)
 }
@@ -57,6 +59,7 @@ func New(
 	appBuilder *builder.Builder,
 	rt *appruntime.Manager,
 	mcpMgr *mcpclient.Manager,
+	notifier *notify.Dispatcher,
 ) *Harness {
 	return &Harness{
 		cfg:         cfg,
@@ -66,6 +69,7 @@ func New(
 		builder:     appBuilder,
 		runtime:     rt,
 		mcp:         mcpMgr,
+		notifier:    notifier,
 		approvals:   NewApprovalBroker(),
 	}
 }
@@ -380,9 +384,22 @@ func (h *Harness) buildToolDefs(t *db.Topic, loadedMCPTools map[string]llm.ToolD
 					"cron_expr":   map[string]any{"type": "string", "description": "Standard 5-field cron expression or descriptor like '0 9 * * *', '0 9 * * 1', '@daily', '@every 1h' (for create)"},
 					"action_type": map[string]any{"type": "string", "description": "agent_prompt (runs AI prompt) or app_webhook (POSTs to topic app route)"},
 					"payload":     map[string]any{"type": "string", "description": "Prompt text (for agent_prompt) or relative app path like /_cron/sync (for app_webhook)"},
+					"notify_on":   map[string]any{"type": "string", "description": "Notification policy: none, error, or always"},
 					"job_id":      map[string]any{"type": "string", "description": "Job UUID (for delete)"},
 				},
 				"required": []string{"action"},
+			},
+		},
+		{
+			Name:        "send_notification",
+			Description: "Proactively send a push notification to the user's configured Telegram / Discord / Slack / ntfy channels (useful for alerts, reminders, or scheduled digests).",
+			Parameters: map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"title":   map[string]any{"type": "string", "description": "Short notification title"},
+					"message": map[string]any{"type": "string", "description": "Notification body text"},
+				},
+				"required": []string{"title", "message"},
 			},
 		},
 		{
@@ -592,6 +609,7 @@ func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall,
 			CronExpr   string `json:"cron_expr"`
 			ActionType string `json:"action_type"`
 			Payload    string `json:"payload"`
+			NotifyOn   string `json:"notify_on"`
 			JobID      string `json:"job_id"`
 		}
 		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
@@ -615,6 +633,7 @@ func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall,
 				CronExpr:   args.CronExpr,
 				ActionType: args.ActionType,
 				Payload:    args.Payload,
+				NotifyOn:   args.NotifyOn,
 				Enabled:    true,
 			}
 			if err := h.store.CreateTopicJob(ctx, j); err != nil {
@@ -640,6 +659,28 @@ func (h *Harness) executeTool(ctx context.Context, t *db.Topic, tc llm.ToolCall,
 		default:
 			return "", fmt.Errorf("unsupported action %q (use list, create, or delete)", args.Action)
 		}
+
+	case "send_notification":
+		var args struct {
+			Title   string `json:"title"`
+			Message string `json:"message"`
+		}
+		if err := json.Unmarshal(tc.Arguments, &args); err != nil {
+			return "", err
+		}
+		if h.notifier == nil {
+			return `{"delivered": 0, "note": "No notification channels configured"}`, nil
+		}
+		link := ""
+		if t.AppStatus == "ready" {
+			link = "/apps/" + t.Slug + "/"
+		}
+		n, err := h.notifier.SendAll(ctx, args.Title, args.Message, link)
+		if err != nil {
+			return "", err
+		}
+		out, _ := json.Marshal(map[string]any{"delivered": n})
+		return string(out), nil
 
 	case "web_fetch":
 		var args struct {
